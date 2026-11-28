@@ -72,5 +72,18 @@ the looper then marks it `promoted` or `declined` here with the date.
   claims are unaffected. Proposal: kernel keeps the relayed IdP `tid` as `origin_tid` (oauth already forwards
   `origin_*`), and oauth's matcher docs name `origin_tid` for Entra; or ClaimMatcher refuses `tid` as a key. A
   kernel contract change, so not made here.
+- **A sign-in state key of its own, not derived from the client secrets** (2026-11-28, #41): `StateCodec`'s
+  AES-GCM key is SHA-256 of the fleet providers' client secrets and the Apple .p8. A `CLIENT_AUTH_FEDERATED`
+  provider has no secret, so with #41 the key loses the Microsoft secret, and a fleet whose providers were all
+  federated would have none: #41 refuses that config rather than keying the state with a constant. Rotating any
+  client secret also voids every sign-in in flight. Proposal: a `Secrets.state_key` (32 random bytes, generated
+  once by the fleet's pipeline and never expiring), the key when set, the secrets kept as the fallback. A new
+  secret input in oauth.proto, so not made here.
+- **Entra and ES256 client assertions** (2026-11-28, #41): kernel signs `MintExternalServiceToken` tokens ES256
+  (kernel.proto: "Anthropic WIF rejects EdDSA"). Microsoft documents RS256 as the only tested algorithm for
+  workload identity federation ("exchanging tokens signed with other algorithms may work, but haven't been
+  tested"); kernel#27 already plans RS256 for external audiences "if the clouds require it". If Entra refuses
+  the ES256 assertion (an `invalid_client` on the token exchange, logged with its AADSTS code), RS256 for the
+  `api://AzureADTokenExchange` audience is kernel#27's to add; oauth sends whatever kernel mints, unchanged.
 
 ## Promoted / declined
