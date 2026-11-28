@@ -10,6 +10,7 @@ Offers fleet-wide providers plus each tenant's IdPs from its config slice. Unrel
 - Sign-in: per-tenant OIDC IdPs, Custom domain lookup, fresh-sign-in legs (#15)
 - Tenant providers: a deleted tenant leaves nothing behind (#11)
 - `gates` recipe in the justfile (#10; a `gates` recipe is already on main since b6e6a36)
+- Sign in with Microsoft without a client secret: a kernel-issued client assertion trusted by an Entra federated credential (#41; kernel#27; Jody 2026-11-28). Hub, on its recommendation with Jody's standing agreement (tp-act-on-recommendations), 2026-11-27.
 
 ## Later
 - Release: tag from v0.1.0 and publish the image (#5; blocked on tacplus-dev/looper#12)
