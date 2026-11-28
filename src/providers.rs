@@ -14,7 +14,7 @@ use tracing::{error, info, warn};
 
 use oauth_model::types::services::kernel::kernel::TenantConfigEntry;
 use oauth_model::types::services::oauth::oauth::{
-    Config, OAuthProvider, OAuthTenantConfig, ProviderConfig,
+    ClientAuth, Config, OAuthProvider, OAuthTenantConfig, ProviderConfig,
 };
 
 /// `ListProvidersResponse.providers`' `assert_max_size`. The generated server
@@ -61,10 +61,15 @@ fn tenant_label(tenant: &str) -> &str {
 }
 
 /// Why `p` cannot authenticate to its token endpoint, if it cannot: a Sign in
-/// with Apple provider needs the .p8 key from the pod env, any other a static
-/// `client_secret`. `client_secret` is not schema-required (an Apple provider
-/// has none), so this is what keeps a provider missing both from being offered.
+/// with Apple provider needs the .p8 key from the pod env, a federated one
+/// nothing here (kernel mints its client assertion per exchange), any other a
+/// static `client_secret`. `client_secret` is not schema-required (an Apple or
+/// federated provider has none), so this is what keeps a provider missing its
+/// credential from being offered.
 pub fn credential_error(p: &ProviderConfig, apple_key_p8: &str) -> Option<String> {
+    if p.client_auth == ClientAuth::Federated as i32 {
+        return p.apple.is_some().then(|| "it sets apple, which a federated client_auth cannot use".to_string());
+    }
     match &p.apple {
         Some(_) if apple_key_p8.is_empty() => Some(
             "it sets apple, but PROTO_SERVICES_OAUTH_SECRETS_APPLE_SIGNIN_KEY_P8 is empty".to_string(),
@@ -467,6 +472,26 @@ mod tests {
         // With it, Apple is offered.
         let got = offered(&cfg, &slices, P8);
         assert_eq!(names(&got)[2], ("Apple", true));
+    }
+
+    /// A federated provider needs no client_secret: kernel mints its client
+    /// assertion. It cannot also be an Apple provider, whose secret is minted
+    /// from the .p8 instead.
+    #[test]
+    fn a_federated_provider_needs_no_client_secret() {
+        let mut entra = fleet("Microsoft", "https://login.microsoftonline.com/common/v2.0");
+        entra.client_secret.clear();
+        entra.client_auth = ClientAuth::Federated as i32;
+        let mut apple = fleet("Apple", "https://appleid.apple.com");
+        apple.client_secret.clear();
+        apple.apple = Some(AppleSignIn::default());
+        apple.client_auth = ClientAuth::Federated as i32;
+        let mut secret = fleet("Google", "https://accounts.google.com");
+        secret.client_auth = ClientAuth::Secret as i32;
+
+        let (got, log) = logs(|| offered(&config(vec![entra, apple, secret]), &[], P8));
+        assert_eq!(names(&got), [("Microsoft", true), ("Apple", false), ("Google", true)]);
+        assert!(log.contains("which a federated client_auth cannot use"), "{log}");
     }
 
     #[test]

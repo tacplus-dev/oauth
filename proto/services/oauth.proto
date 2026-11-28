@@ -137,7 +137,8 @@ message ProviderConfig {
 
   // client_secret is the OAuth2 client secret. Required for every provider
   // except one with `apple` set, whose secret is minted per token exchange
-  // (see AppleSignIn). The oauth service refuses a provider that has neither.
+  // (see AppleSignIn), or one with client_auth CLIENT_AUTH_FEDERATED. The
+  // oauth service refuses a provider that has none of these.
   string client_secret = 6;
 
   // authorization_endpoint overrides the auto-discovered authorization URL.
@@ -202,6 +203,37 @@ message ProviderConfig {
   // that carries no such claim keeps its `email`: Microsoft verifies an MSA's
   // address. Empty forwards `email` as the IDP sent it.
   string email_verified_claim = 15;
+
+  // client_auth is how this provider's client authenticates to its token
+  // endpoint. Unspecified is CLIENT_AUTH_SECRET.
+  ClientAuth client_auth = 16;
+
+  // client_assertion_audience is the `aud` of the client assertion a
+  // CLIENT_AUTH_FEDERATED provider presents, and must equal the audience of
+  // the IDP's federated credential. Empty means "api://AzureADTokenExchange",
+  // Microsoft Entra ID's in its global cloud. Ignored for any other client_auth.
+  string client_assertion_audience = 17 [(spec.assert_max_size) = 256];
+}
+
+// ClientAuth is how a provider's client authenticates to its token endpoint.
+enum ClientAuth {
+  // CLIENT_AUTH_UNSPECIFIED is CLIENT_AUTH_SECRET.
+  CLIENT_AUTH_UNSPECIFIED = 0;
+
+  // CLIENT_AUTH_SECRET sends client_secret, or with `apple` the secret minted
+  // per token exchange.
+  CLIENT_AUTH_SECRET = 1;
+
+  // CLIENT_AUTH_FEDERATED sends a client assertion (RFC 7523,
+  // client_assertion_type urn:ietf:params:oauth:client-assertion-type:jwt-bearer)
+  // and no secret: a token kernel mints for each token exchange with
+  // minter.Minter.MintExternalServiceToken, sub = oauth's SPIFFE ID, aud =
+  // client_assertion_audience. The IDP trusts it through a federated
+  // credential naming kernel's issuer, that subject and that audience
+  // (Microsoft Entra ID: a federated identity credential on the app
+  // registration), so there is no secret to expire. oauth's delegate must list
+  // the audience in external_audiences. Not with `apple`.
+  CLIENT_AUTH_FEDERATED = 2;
 }
 
 // AppleSignIn carries what Sign in with Apple needs beyond plain OIDC.

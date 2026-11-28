@@ -8,9 +8,16 @@ use sha2::{Digest, Sha256};
 use tokio::sync::RwLock;
 use tracing::{info, warn};
 
-use oauth_model::types::services::oauth::oauth::ProviderConfig;
+use oauth_model::types::services::oauth::oauth::{ClientAuth, ProviderConfig};
 
 use crate::apple::AppleClientSecret;
+
+/// RFC 7523 §2.2: the client authenticates with a JWT bearer assertion.
+const JWT_BEARER_ASSERTION_TYPE: &str = "urn:ietf:params:oauth:client-assertion-type:jwt-bearer";
+
+/// The audience Microsoft Entra ID's global cloud requires of a federated
+/// credential's assertion; a provider's `client_assertion_audience` when unset.
+pub const ENTRA_ASSERTION_AUDIENCE: &str = "api://AzureADTokenExchange";
 
 /// Subset of .well-known/openid-configuration that we need.
 #[derive(Debug, Clone, Default, serde::Deserialize)]
@@ -431,13 +438,34 @@ impl OidcClient {
         Ok(format!("{auth_endpoint}?{query}"))
     }
 
+    /// The `aud` of the client assertion a CLIENT_AUTH_FEDERATED provider
+    /// presents, or None for a provider that authenticates with a secret (or an
+    /// unknown index). The caller has kernel mint the assertion for it and
+    /// passes it to `exchange_code`.
+    pub fn client_assertion_audience(&self, provider_index: i32) -> Option<String> {
+        let p = &self.providers.get(&provider_index)?.provider_cfg;
+        if p.client_auth != ClientAuth::Federated as i32 {
+            return None;
+        }
+        Some(if p.client_assertion_audience.is_empty() {
+            ENTRA_ASSERTION_AUDIENCE.to_string()
+        } else {
+            p.client_assertion_audience.clone()
+        })
+    }
+
     /// Exchange an authorization code for IDP tokens.
+    ///
+    /// `client_assertion` is the kernel-minted assertion of a federated
+    /// provider (see `client_assertion_audience`), sent in place of a client
+    /// secret; it is ignored for any other provider.
     pub async fn exchange_code(
         &self,
         provider_index: i32,
         code: &str,
         code_verifier: &str,
         redirect_uri: &str,
+        client_assertion: Option<&str>,
     ) -> Result<TokenResponse, ExchangeError> {
         let prov = self.providers.get(&provider_index).ok_or_else(|| ExchangeError {
             kind: ExchangeErrorKind::Internal,
@@ -457,27 +485,35 @@ impl OidcClient {
             .await
             .map_err(|e| fail(ExchangeErrorKind::Unavailable, "discovery failed", e))?;
 
-        let client_secret = match &prov.apple_secret {
-            Some(apple) => {
-                let now = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_secs() as i64;
-                apple
-                    .mint(now)
-                    .map_err(|e| fail(ExchangeErrorKind::Misconfigured, "client secret not minted", e))?
-            }
-            None => prov.provider_cfg.client_secret.clone(),
-        };
-
-        let params = [
+        let client_secret: String;
+        let mut params = vec![
             ("grant_type", "authorization_code"),
             ("code", code),
             ("redirect_uri", prov.redirect_uri(redirect_uri)),
             ("client_id", &prov.provider_cfg.client_id),
-            ("client_secret", &client_secret),
             ("code_verifier", code_verifier),
         ];
+        if prov.provider_cfg.client_auth == ClientAuth::Federated as i32 {
+            let assertion = client_assertion.filter(|a| !a.is_empty()).ok_or_else(|| {
+                fail(ExchangeErrorKind::Internal, "no client assertion", "federated provider without its client assertion".to_string())
+            })?;
+            params.push(("client_assertion_type", JWT_BEARER_ASSERTION_TYPE));
+            params.push(("client_assertion", assertion));
+        } else {
+            client_secret = match &prov.apple_secret {
+                Some(apple) => {
+                    let now = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_secs() as i64;
+                    apple
+                        .mint(now)
+                        .map_err(|e| fail(ExchangeErrorKind::Misconfigured, "client secret not minted", e))?
+                }
+                None => prov.provider_cfg.client_secret.clone(),
+            };
+            params.push(("client_secret", &client_secret));
+        }
 
         let resp = prov
             .http_client

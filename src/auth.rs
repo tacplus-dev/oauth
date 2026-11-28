@@ -8,7 +8,9 @@ use tracing::{error, info, warn};
 use oauth_model::s2sm::internal::grpc::servers::services::oauth::auth::AuthHandler;
 use oauth_model::s2sm::ServiceManager;
 use oauth_model::types::sys::token::JwtPayloadType;
-use oauth_model::types::sys::tokenrequest::tokenrequest::{AuthBrokerKind, MintUserTokenRequest, TokenMintResponse};
+use oauth_model::types::sys::tokenrequest::tokenrequest::{
+    AuthBrokerKind, MintExternalServiceTokenRequest, MintUserTokenRequest, TokenMintResponse,
+};
 use oauth_model::types::services::oauth::helpers::secrets_from_env_var;
 use oauth_model::types::services::oauth::oauth::{
     AuthorizeRequest, AuthorizeResponse, CallbackRequest, CallbackResponse,
@@ -50,14 +52,22 @@ async fn check_pending_session(
     ))
 }
 
-/// Kernel, as the sign-in handlers call it: MintUserToken and the
-/// CliTokenBroker stream.
+/// How long a federated provider's client assertion lives. It is minted for
+/// one token exchange, sent at once and never cached; kernel refuses more than
+/// 600 seconds.
+const CLIENT_ASSERTION_LIFETIME_SECS: i64 = 300;
+
+/// Kernel, as the sign-in handlers call it: MintUserToken, the client
+/// assertion of a federated provider, and the CliTokenBroker stream.
 ///
 /// A trait so the tests can run a handler and see what reaches kernel; the
 /// service uses `ClusterKernel`.
 #[tonic::async_trait]
 trait Kernel: Send + Sync {
     async fn mint_user_token(&self, req: &MintUserTokenRequest) -> Result<TokenMintResponse, tonic::Status>;
+    /// A token of oauth's own identity for `audience`, from
+    /// MintExternalServiceToken: sub = oauth's SPIFFE ID, a fresh jti.
+    async fn mint_client_assertion(&self, audience: &str, trace_id: &str) -> Result<String, tonic::Status>;
     async fn broker_send(&self, msg: &CliTokenBrokerRequest) -> Result<(), tonic::Status>;
 }
 
@@ -72,6 +82,27 @@ struct ClusterKernel {
 impl Kernel for ClusterKernel {
     async fn mint_user_token(&self, req: &MintUserTokenRequest) -> Result<TokenMintResponse, tonic::Status> {
         Ok(self.sm.s2s().kernel().mint_client().mint_user_token(req.clone()).await?.into_inner())
+    }
+
+    async fn mint_client_assertion(&self, audience: &str, trace_id: &str) -> Result<String, tonic::Status> {
+        let input_token = self
+            .sm
+            .get_token()
+            .await
+            .map_err(|e| tonic::Status::unavailable(format!("oauth's own service token: {e}")))?;
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() as i64;
+        let request = MintExternalServiceTokenRequest {
+            input_token,
+            aud: audience.to_string(),
+            exp: now + CLIENT_ASSERTION_LIFETIME_SECS,
+            trace_id: trace_id.to_string(),
+            ..Default::default()
+        };
+        let resp = self.sm.s2s().kernel().minter_client().mint_external_service_token(request).await?.into_inner();
+        resp.access_token
+            .map(|t| t.base64)
+            .filter(|b| !b.is_empty())
+            .ok_or_else(|| tonic::Status::internal("MintExternalServiceToken returned no token"))
     }
 
     async fn broker_send(&self, msg: &CliTokenBrokerRequest) -> Result<(), tonic::Status> {
@@ -273,6 +304,15 @@ async fn flow_state(
     // tenant knows. Only an operator who gave none leaves it to the tenants'.
     let operator_keyed = !apple_key_p8.is_empty() || cfg.providers.iter().any(|p| !p.client_secret.is_empty());
     let key_providers = if operator_keyed { &cfg.providers } else { &config.providers };
+    // A federated provider has no secret, so a list of only those would key
+    // the state with a constant anyone can compute, and anyone could seal a
+    // state (a CLI session's included). Refused rather than offered.
+    let keyed = operator_keyed || key_providers.iter().any(|p| !p.client_secret.is_empty());
+    if !keyed && config.providers.iter().any(|p| p.enable) {
+        return Err("no secret keys the sign-in state: a federated provider has no client_secret, \
+                    so another provider's client_secret or the Apple .p8 key must be set"
+            .into());
+    }
     let state_codec = StateCodec::new(key_providers, apple_key_p8, config.nonce_expire_seconds);
 
     Ok(AuthState {
@@ -849,6 +889,25 @@ fn check_callback_url(
 /// is not available right now" (FAILED_PRECONDITION) or "sign-in was refused,
 /// try again" (UNAUTHENTICATED) applies. The message names the provider and
 /// the reason class only; what the provider answered goes to the log.
+/// A federated provider's client assertion kernel would not mint, as the
+/// token exchange it stops. Kernel refusing it (oauth's delegate does not list
+/// the audience in external_audiences, say) is the operator's to fix, as a
+/// refused client secret is.
+fn assertion_error(provider: &str, e: tonic::Status) -> ExchangeError {
+    use tonic::Code;
+    let kind = match e.code() {
+        Code::Unavailable | Code::DeadlineExceeded | Code::ResourceExhausted => ExchangeErrorKind::Unavailable,
+        Code::Internal | Code::Unknown | Code::DataLoss => ExchangeErrorKind::Internal,
+        _ => ExchangeErrorKind::Misconfigured,
+    };
+    ExchangeError {
+        kind,
+        provider: provider.to_string(),
+        reason: "client assertion not minted",
+        detail: format!("kernel MintExternalServiceToken: {e}"),
+    }
+}
+
 fn exchange_status(e: ExchangeError) -> tonic::Status {
     let (provider, reason) = (&e.provider, e.reason);
     match e.kind {
@@ -1104,7 +1163,17 @@ impl AuthHandler for AuthImpl {
         // decode.
         check_callback_url(&state.config, provider_index, &payload.callback_url)?;
 
-        // 3. Exchange authorization code for IDP tokens.
+        // 3. Exchange authorization code for IDP tokens. A federated provider
+        // authenticates with a client assertion kernel mints for this exchange.
+        let client_assertion = match state.oidc_client.client_assertion_audience(provider_index) {
+            Some(audience) => Some(
+                self.kernel
+                    .mint_client_assertion(&audience, &req.trace_id)
+                    .await
+                    .map_err(|e| exchange_status(assertion_error(&state.config.providers[provider_index as usize].name, e)))?,
+            ),
+            None => None,
+        };
         let token_resp = state
             .oidc_client
             .exchange_code(
@@ -1112,6 +1181,7 @@ impl AuthHandler for AuthImpl {
                 &req.code,
                 &payload.code_verifier,
                 &payload.callback_url,
+                client_assertion.as_deref(),
             )
             .await
             .map_err(exchange_status)?;
@@ -2686,7 +2756,7 @@ mod apple_signin_tests {
         //    then the id_token verified against Apple's JWKS and bound to the
         //    issuer and Services ID.
         let tokens = client
-            .exchange_code(0, &q["code"], &payload.code_verifier, &payload.callback_url)
+            .exchange_code(0, &q["code"], &payload.code_verifier, &payload.callback_url, None)
             .await
             .expect("the fake Apple accepts the minted client secret");
         let sent = apple.token_forms.lock().unwrap().last().cloned().unwrap();
@@ -2724,7 +2794,7 @@ mod apple_signin_tests {
         let client = OidcClient::new(&cfg.providers, &[], 3600, other_p8).await.unwrap();
 
         let err = client
-            .exchange_code(0, APPLE_CODE, "verifier", SPA)
+            .exchange_code(0, APPLE_CODE, "verifier", SPA, None)
             .await
             .expect_err("Apple must refuse a secret it cannot verify");
         assert_eq!(err.reason, "invalid_client", "got {err}");
@@ -2934,6 +3004,7 @@ mod entra_signin_tests {
     use super::*;
     use crate::oidc::classify_token_error;
     use crate::providers::ProviderOwner;
+    use oauth_model::types::services::oauth::oauth::ClientAuth;
     use prost_wkt_types::value::Kind;
     use serde_json::json;
     use std::sync::Mutex;
@@ -2990,14 +3061,31 @@ mod entra_signin_tests {
     /// must never reach the person; the tests look for this code in messages.
     const AADSTS_BAD_SECRET: &str = "AADSTS7000215: Invalid client secret provided.";
     const AADSTS_BAD_CODE: &str = "AADSTS70008: The provided authorization code has expired.";
+    const AADSTS_NO_FEDERATED_RECORD: &str =
+        "AADSTS700213: No matching federated identity record found for presented assertion.";
+
+    /// The client assertion the recording kernel mints, which the fake Entra's
+    /// federated credential trusts.
+    const ENTRA_ASSERTION: &str = "kernel-minted-client-assertion";
 
     /// What Entra's token endpoint checks before it answers, and the RFC 6749
-    /// error it answers with: the app's client secret (`invalid_client`), then
-    /// the code and redirect_uri of the authorization it issued
-    /// (`invalid_grant`).
+    /// error it answers with: the app's client secret, or else a client
+    /// assertion its federated credential trusts (`invalid_client`), then the
+    /// code and redirect_uri of the authorization it issued (`invalid_grant`).
     fn entra_accepts(form: &HashMap<String, String>) -> Result<(), (&'static str, serde_json::Value)> {
         let field = |k: &str| form.get(k).map(String::as_str).unwrap_or("");
-        if field("client_id") != CLIENT_ID || field("client_secret") != CLIENT_SECRET {
+        if form.contains_key("client_assertion") {
+            if field("client_id") != CLIENT_ID
+                || form.contains_key("client_secret")
+                || field("client_assertion_type") != "urn:ietf:params:oauth:client-assertion-type:jwt-bearer"
+                || field("client_assertion") != ENTRA_ASSERTION
+            {
+                return Err((
+                    "401 Unauthorized",
+                    json!({"error": "invalid_client", "error_description": AADSTS_NO_FEDERATED_RECORD, "error_codes": [700213]}),
+                ));
+            }
+        } else if field("client_id") != CLIENT_ID || field("client_secret") != CLIENT_SECRET {
             return Err((
                 "401 Unauthorized",
                 json!({"error": "invalid_client", "error_description": AADSTS_BAD_SECRET, "error_codes": [7000215]}),
@@ -3179,7 +3267,7 @@ mod entra_signin_tests {
         //    per-directory issuer and the app's client id, then the email gate.
         let payload = codec.decode(&state).unwrap();
         let tokens = client
-            .exchange_code(0, ENTRA_CODE, &payload.code_verifier, &payload.callback_url)
+            .exchange_code(0, ENTRA_CODE, &payload.code_verifier, &payload.callback_url, None)
             .await
             .expect("the fake Entra accepts the client secret");
         let sent = entra.token_forms.lock().unwrap().last().cloned().unwrap();
@@ -3244,7 +3332,7 @@ mod entra_signin_tests {
         // 2. MintCallbackTokens' steps, as it runs them.
         let payload = codec.decode(&state).unwrap();
         let tokens = client
-            .exchange_code(0, ENTRA_CODE, &payload.code_verifier, &payload.callback_url)
+            .exchange_code(0, ENTRA_CODE, &payload.code_verifier, &payload.callback_url, None)
             .await
             .expect("the fake Entra accepts the client secret");
         let jwks = client.fetch_jwks(0).await.expect("Entra JWKS");
@@ -3274,7 +3362,7 @@ mod entra_signin_tests {
         let client = OidcClient::new(&[p], &[], 3600, "").await.unwrap();
 
         let err = client
-            .exchange_code(0, ENTRA_CODE, "verifier", SPA)
+            .exchange_code(0, ENTRA_CODE, "verifier", SPA, None)
             .await
             .expect_err("Entra must refuse a wrong secret");
         assert_eq!(err.kind, ExchangeErrorKind::Misconfigured, "got {err}");
@@ -3292,7 +3380,7 @@ mod entra_signin_tests {
         p.client_secret = "stale-secret".to_string();
         let client = OidcClient::new(&[p], &[], 3600, "").await.unwrap();
 
-        let err = client.exchange_code(0, ENTRA_CODE, "verifier", SPA).await.unwrap_err();
+        let err = client.exchange_code(0, ENTRA_CODE, "verifier", SPA, None).await.unwrap_err();
         let status = exchange_status(err);
         assert_eq!(status.code(), tonic::Code::FailedPrecondition, "got {status:?}");
         let msg = status.message();
@@ -3309,7 +3397,7 @@ mod entra_signin_tests {
         let entra = spawn_fake_entra(|base| entra_id_token(&format!("{base}/{TID}/v2.0"), Some(TID), &[])).await;
         let client = OidcClient::new(&[entra_provider(&entra.base)], &[], 3600, "").await.unwrap();
 
-        let err = client.exchange_code(0, "an-expired-code", "verifier", SPA).await.unwrap_err();
+        let err = client.exchange_code(0, "an-expired-code", "verifier", SPA, None).await.unwrap_err();
         assert_eq!(err.kind, ExchangeErrorKind::Refused, "got {err}");
         let status = exchange_status(err);
         assert_eq!(status.code(), tonic::Code::Unauthenticated, "got {status:?}");
@@ -3329,7 +3417,7 @@ mod entra_signin_tests {
         p.token_endpoint = dead;
         let client = OidcClient::new(&[p], &[], 3600, "").await.unwrap();
 
-        let err = client.exchange_code(0, ENTRA_CODE, "verifier", SPA).await.unwrap_err();
+        let err = client.exchange_code(0, ENTRA_CODE, "verifier", SPA, None).await.unwrap_err();
         assert_eq!(err.kind, ExchangeErrorKind::Unavailable, "got {err}");
         let status = exchange_status(err);
         assert_eq!(status.code(), tonic::Code::Unavailable, "got {status:?}");
@@ -3457,7 +3545,7 @@ mod entra_signin_tests {
         let cfg = config(vec![entra_provider(&entra.base)]);
         let client = OidcClient::new(&cfg.providers, &[], 3600, "").await.expect("oidc client");
         let tokens = client
-            .exchange_code(0, ENTRA_CODE, "verifier", SPA)
+            .exchange_code(0, ENTRA_CODE, "verifier", SPA, None)
             .await
             .expect("the fake Entra accepts the client secret");
         let jwks = client.fetch_jwks(0).await.expect("Entra JWKS");
@@ -3691,6 +3779,10 @@ mod entra_signin_tests {
     #[derive(Default)]
     struct RecordingKernel {
         mints: Mutex<Vec<MintUserTokenRequest>>,
+        /// Each client assertion asked for: its audience and trace_id.
+        assertions: Mutex<Vec<(String, String)>>,
+        /// Set to refuse every client assertion with this code.
+        refuse_assertions: Option<tonic::Code>,
         broker: Mutex<Vec<CliTokenBrokerRequest>>,
     }
 
@@ -3699,6 +3791,14 @@ mod entra_signin_tests {
         async fn mint_user_token(&self, req: &MintUserTokenRequest) -> Result<TokenMintResponse, tonic::Status> {
             self.mints.lock().unwrap().push(req.clone());
             Ok(TokenMintResponse::default())
+        }
+
+        async fn mint_client_assertion(&self, audience: &str, trace_id: &str) -> Result<String, tonic::Status> {
+            self.assertions.lock().unwrap().push((audience.to_string(), trace_id.to_string()));
+            match self.refuse_assertions {
+                Some(code) => Err(tonic::Status::new(code, "audience not in the delegate's external_audiences")),
+                None => Ok(ENTRA_ASSERTION.to_string()),
+            }
         }
 
         async fn broker_send(&self, msg: &CliTokenBrokerRequest) -> Result<(), tonic::Status> {
@@ -3733,6 +3833,31 @@ mod entra_signin_tests {
     /// carries `session_id`, the request carrying TRACE_ID, and answer what
     /// reached kernel.
     async fn run_callback(session_id: Option<&str>) -> RecordingKernel {
+        let (kernel, result, _) = callback_with(RecordingKernel::default(), entra_provider, session_id).await;
+        result.expect("the callback completes");
+        kernel
+    }
+
+    /// An Entra provider that authenticates with a kernel-minted client
+    /// assertion, no secret.
+    fn federated_entra_provider(base: &str) -> ProviderConfig {
+        ProviderConfig {
+            client_secret: String::new(),
+            client_auth: ClientAuth::Federated as i32,
+            ..entra_provider(base)
+        }
+    }
+
+    /// Run MintCallbackTokens against the fake Entra, with `provider` its
+    /// provider 0, `kernel` as kernel and the request carrying TRACE_ID; answer
+    /// what reached kernel, the callback's result and the forms the fake's
+    /// token endpoint was sent. A disabled provider with a client secret keys
+    /// the state, as Google's does in the fleet.
+    async fn callback_with(
+        kernel: RecordingKernel,
+        provider: fn(&str) -> ProviderConfig,
+        session_id: Option<&str>,
+    ) -> (RecordingKernel, Result<CallbackResponse, tonic::Status>, Vec<HashMap<String, String>>) {
         let entra = spawn_fake_entra(|base| {
             entra_id_token(
                 &format!("{base}/{TID}/v2.0"),
@@ -3741,33 +3866,134 @@ mod entra_signin_tests {
             )
         })
         .await;
-        let kernel = Arc::new(RecordingKernel::default());
+        let kernel = Arc::new(kernel);
         let auth = AuthImpl::with_kernel(
             Arc::clone(&kernel) as Arc<dyn Kernel>,
             Arc::new(RwLock::new(HashMap::new())),
             Arc::new(NoLookups),
             Arc::new(NoLookups),
         );
-        auth.apply_config(&config(vec![entra_provider(&entra.base)])).await.unwrap();
+        let keying = ProviderConfig { enable: false, name: "google".to_string(), ..entra_provider("https://accounts.google.com") };
+        auth.apply_config(&config(vec![provider(&entra.base), keying])).await.unwrap();
         let state = {
             let guard = auth.flow.state.read().await;
             let s = guard.as_ref().unwrap();
             s.state_codec.encode(&s.keys[0], SPA, &generate_code_verifier(), session_id)
         };
 
-        auth.mint_callback_tokens(
-            None,
-            CallbackRequest {
-                code: ENTRA_CODE.to_string(),
-                state,
-                trace_id: TRACE_ID.to_string(),
-                ..Default::default()
-            },
-        )
-        .await
-        .expect("the callback completes");
+        let result = auth
+            .mint_callback_tokens(
+                None,
+                CallbackRequest {
+                    code: ENTRA_CODE.to_string(),
+                    state,
+                    trace_id: TRACE_ID.to_string(),
+                    ..Default::default()
+                },
+            )
+            .await;
         drop(auth);
-        Arc::into_inner(kernel).unwrap()
+        let forms = entra.token_forms.lock().unwrap().clone();
+        (Arc::into_inner(kernel).unwrap(), result, forms)
+    }
+
+    /// Trace propagation (looper#51): a federated provider's client assertion,
+    /// which the callback has kernel mint for its token exchange, is asked for
+    /// with the callback's trace_id. It goes to the token endpoint in place of
+    /// a secret, and Entra's federated credential accepts it.
+    #[tokio::test]
+    async fn the_callback_trace_id_arrives_on_mint_client_assertion() {
+        let (kernel, result, forms) =
+            callback_with(RecordingKernel::default(), federated_entra_provider, None).await;
+        result.expect("the fake Entra trusts the kernel-minted assertion");
+        assert_eq!(
+            kernel.assertions.into_inner().unwrap(),
+            [("api://AzureADTokenExchange".to_string(), TRACE_ID.to_string())]
+        );
+        assert_eq!(forms.len(), 1);
+        assert_eq!(forms[0]["client_assertion"], ENTRA_ASSERTION);
+        assert_eq!(forms[0]["client_assertion_type"], "urn:ietf:params:oauth:client-assertion-type:jwt-bearer");
+        assert!(!forms[0].contains_key("client_secret"), "a federated provider sends no secret: {:?}", forms[0]);
+        let mints = kernel.mints.into_inner().unwrap();
+        assert_eq!(mints.len(), 1, "the sign-in completes");
+        assert_eq!(mints[0].subject, ENTRA_SUB);
+    }
+
+    /// A provider with a secret has no assertion minted.
+    #[tokio::test]
+    async fn a_secret_provider_mints_no_client_assertion() {
+        let kernel = run_callback(None).await;
+        assert!(kernel.assertions.into_inner().unwrap().is_empty());
+    }
+
+    /// Kernel refusing the assertion (oauth's delegate does not list the
+    /// audience) is the operator's to fix: FAILED_PRECONDITION, as a refused
+    /// secret is, and nothing reaches Entra or MintUserToken.
+    #[tokio::test]
+    async fn a_refused_client_assertion_stops_the_sign_in() {
+        let kernel = RecordingKernel { refuse_assertions: Some(tonic::Code::PermissionDenied), ..Default::default() };
+        let (kernel, result, forms) = callback_with(kernel, federated_entra_provider, None).await;
+        let status = result.unwrap_err();
+        assert_eq!(status.code(), tonic::Code::FailedPrecondition, "{status:?}");
+        assert!(status.message().contains("client assertion not minted"), "{status:?}");
+        assert!(forms.is_empty(), "nothing is sent to the token endpoint");
+        assert!(kernel.mints.into_inner().unwrap().is_empty());
+    }
+
+    /// Entra not trusting the assertion (no federated credential matches its
+    /// issuer, subject and audience) is invalid_client: FAILED_PRECONDITION.
+    #[tokio::test]
+    async fn an_untrusted_client_assertion_is_misconfigured() {
+        let entra = spawn_fake_entra(|base| entra_id_token(&format!("{base}/{TID}/v2.0"), Some(TID), &[])).await;
+        let client = OidcClient::new(&[federated_entra_provider(&entra.base)], &[], 3600, "").await.unwrap();
+        let err = client.exchange_code(0, ENTRA_CODE, "verifier", SPA, Some("another-issuers-token")).await.unwrap_err();
+        assert_eq!(err.kind, ExchangeErrorKind::Misconfigured, "got {err}");
+        assert_eq!(err.reason, "invalid_client");
+        assert_eq!(exchange_status(err).code(), tonic::Code::FailedPrecondition);
+    }
+
+    /// A federated provider never falls back to a secret: without its
+    /// assertion nothing is sent.
+    #[tokio::test]
+    async fn a_federated_exchange_without_an_assertion_sends_nothing() {
+        let entra = spawn_fake_entra(|base| entra_id_token(&format!("{base}/{TID}/v2.0"), Some(TID), &[])).await;
+        let p = ProviderConfig { client_secret: CLIENT_SECRET.to_string(), ..federated_entra_provider(&entra.base) };
+        let client = OidcClient::new(&[p], &[], 3600, "").await.unwrap();
+        let err = client.exchange_code(0, ENTRA_CODE, "verifier", SPA, None).await.unwrap_err();
+        assert_eq!(err.kind, ExchangeErrorKind::Internal, "got {err}");
+        assert!(entra.token_forms.lock().unwrap().is_empty());
+    }
+
+    /// The assertion's audience: Entra's global one unless the provider
+    /// names another (a sovereign cloud's); none for a secret provider.
+    #[tokio::test]
+    async fn the_client_assertion_audience_defaults_to_entras() {
+        let base = "https://127.0.0.1:1";
+        let other = ProviderConfig {
+            client_assertion_audience: "api://AzureADTokenExchangeUSGov".to_string(),
+            ..federated_entra_provider(base)
+        };
+        let client = OidcClient::new(&[federated_entra_provider(base), other, entra_provider(base)], &[], 3600, "")
+            .await
+            .unwrap();
+        assert_eq!(client.client_assertion_audience(0).as_deref(), Some("api://AzureADTokenExchange"));
+        assert_eq!(client.client_assertion_audience(1).as_deref(), Some("api://AzureADTokenExchangeUSGov"));
+        assert_eq!(client.client_assertion_audience(2), None);
+    }
+
+    /// Federated providers alone leave no secret to key the sign-in state:
+    /// the config is refused, not keyed with a constant.
+    #[tokio::test]
+    async fn federated_providers_alone_cannot_key_the_state() {
+        let auth = AuthImpl::with_kernel(
+            Arc::new(RecordingKernel::default()),
+            Arc::new(RwLock::new(HashMap::new())),
+            Arc::new(NoLookups),
+            Arc::new(NoLookups),
+        );
+        let err = auth.apply_config(&config(vec![federated_entra_provider("https://127.0.0.1:1")])).await.unwrap_err();
+        assert!(err.to_string().contains("no secret keys the sign-in state"), "{err}");
+        assert!(auth.flow.state.read().await.is_none());
     }
 
     /// Trace propagation (looper#51): the MintUserToken request the callback
