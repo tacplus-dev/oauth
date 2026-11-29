@@ -972,8 +972,10 @@ fn kernel_mint_status(e: tonic::Status) -> tonic::Status {
 /// claims (iss, namespace, entitlements, azp, typ, ...) are left out, as
 /// kernel's claim copy leaves them out; `sub` is the token's subject. `tid` is
 /// one of them since tacplus 2.6.16 (tacplus#284, kernel#32): the tid of the
-/// token's own tenant, stamped by kernel, which drops the IdP's `tid` (Entra's
-/// directory) at mint, so the token never carries the login's.
+/// token's own tenant, stamped by kernel, so the token never carries the
+/// login's. Kernel keeps the IdP's `tid` (Entra's directory) as `origin_tid`
+/// (kernel#79), which is forwarded with the other origin_ claims: on this path
+/// `origin_tid` is the directory's claim, and the one a ClaimMatcher names.
 fn reauth_claims(token: &token::Token, subject: &str) -> prost_wkt_types::Struct {
     let mut fields: HashMap<String, prost_wkt_types::Value> = token
         .claims()
@@ -3719,7 +3721,8 @@ mod entra_signin_tests {
     /// token kernel minted, so a claim-matched tenant (Google `hd` on
     /// `provider_iss`) resolves on that path too. Schematic's own claims are
     /// not handed back to OPA as if they came from the IdP: `tid` among them,
-    /// kernel's tid of the token's tenant, not the Entra directory's.
+    /// kernel's tid of the token's tenant, not the Entra directory's, which
+    /// arrives as `origin_tid` (kernel#79).
     #[test]
     fn the_reauth_path_forwards_the_login_claims_from_the_schematic_token() {
         let mut t = token::Token::new();
@@ -3734,6 +3737,7 @@ mod entra_signin_tests {
             ("typ", json!("refresh")),
             ("origin_iss", json!(issuer_for(TID))),
             ("origin_sub", json!(ENTRA_SUB)),
+            ("origin_tid", json!(TID)),
             ("provider_iss", json!("https://login.microsoftonline.com/common/v2.0")),
             ("hd", json!("contoso.example")),
             ("email", json!(EMAIL)),
@@ -3751,6 +3755,7 @@ mod entra_signin_tests {
         );
         assert_eq!(string_claim(&claims, "origin_iss"), Some(issuer_for(TID).as_str()));
         assert_eq!(string_claim(&claims, "origin_sub"), Some(ENTRA_SUB));
+        assert_eq!(string_claim(&claims, "origin_tid"), Some(TID));
         assert_eq!(string_claim(&claims, "hd"), Some("contoso.example"));
         assert_eq!(string_claim(&claims, "email"), Some(EMAIL));
         assert!(matches!(

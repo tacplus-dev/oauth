@@ -71,7 +71,16 @@ the looper then marks it `promoted` or `declined` here with the date.
   with `claim_key: "tid"` resolves on the first login and not on the re-auth. `hd`, `email` and the `origin_`
   claims are unaffected. Proposal: kernel keeps the relayed IdP `tid` as `origin_tid` (oauth already forwards
   `origin_*`), and oauth's matcher docs name `origin_tid` for Entra; or ClaimMatcher refuses `tid` as a key. A
-  kernel contract change, so not made here.
+  kernel contract change, so not made here. 2026-11-29: done by kernel#79 and this issue (#42): kernel keeps the
+  relayed `tid` as `origin_tid`; `ClaimMatcher.claim_key`, the README and `reauth_claims` name `origin_tid` for an
+  Entra directory, the re-auth test asserts it is forwarded, and a `tid` matcher is warned about at every load
+  (`providers::warn_on_tid_matchers`).
+- **Refuse a `tid` ClaimMatcher in the schema, not only warn** (2026-11-29, #42): oauth warns at load about a
+  `ClaimMatcher` with `claim_key: "tid"`, but cannot refuse it: OPA applies the matchers, and oauth reading a
+  slice it does not own cannot keep kernel from storing it. tacplus has `assert_enum_not_in` and
+  `assert_numeric` `not_in`, no string counterpart. Proposal, for tacplus-dev/tacplus: a string `assert_not_in`
+  (exact values a field refuses), so `claim_key` could carry `[(spec.assert_not_in) = "tid"]` and kernel's
+  `UpdateTenantConfig` would refuse the slice. A tacplus feature, so not made here.
 - **A sign-in state key of its own, not derived from the client secrets** (2026-11-28, #41): `StateCodec`'s
   AES-GCM key is SHA-256 of the fleet providers' client secrets and the Apple .p8. A `CLIENT_AUTH_FEDERATED`
   provider has no secret, so with #41 the key loses the Microsoft secret, and a fleet whose providers were all

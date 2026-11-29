@@ -69,6 +69,24 @@ refused and logged with its tenant; a slice that would take the list past 256 is
 refused whole; the `people` tenant's slice is not read (its providers stay in
 `providers`). An enabled provider missing its credential disables only itself.
 
+A tenant routes users of a fleet-wide IdP to itself with the slice's
+`claim_matchers` (`provider_issuer_url`, `claim_key`, `claim_value`), which OPA
+applies. An Entra directory is matched on `origin_tid`, the directory's GUID:
+
+```yaml
+claim_matchers:
+  - provider_issuer_url: https://login.microsoftonline.com/common/v2.0
+    claim_key: origin_tid
+    claim_value: 72f988bf-86f1-41af-91ab-2d7cd011db47
+```
+
+Not on `tid`: that is kernel's claim, the tid of the token's own tenant, and
+kernel keeps the IdP's as `origin_tid` (kernel#79). The CLI re-auth reads the
+claims back off the Schematic token, which carries `origin_tid` and not the
+directory's `tid`, so a `tid` matcher would route the fresh sign-in and not the
+re-auth. oauth logs a warning, with the tenant, for each such matcher at every
+load; the slice still loads.
+
 ## Tenant providers: where they live
 
 A tenant's sign-in providers live in one place: its `oauth.OAuthTenantConfig`

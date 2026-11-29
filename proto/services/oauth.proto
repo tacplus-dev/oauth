@@ -675,7 +675,12 @@ message ClaimMatcher {
   // provider_issuer_url identifies which cluster IDP this rule applies to.
   string provider_issuer_url = 1 [(spec.assert_url) = URL_SCHEME_HTTPS, (spec.assert_required) = true];
 
-  // claim_key is the JWT claim name (e.g. "hd", "email").
+  // claim_key is the JWT claim name (e.g. "hd", "email"). An Entra directory
+  // is matched on "origin_tid", never "tid": "tid" is kernel's claim, the tid
+  // of the token's own tenant (tacplus 2.6.16, kernel#32), and kernel keeps the
+  // IdP's as "origin_tid" (kernel#79). A re-auth reads the claims back off the
+  // Schematic token, so a "tid" matcher matches the fresh sign-in only; oauth
+  // logs a warning for one at every load.
   string claim_key = 2 [(spec.assert_required) = true, (spec.assert_min_size) = 1];
 
   // claim_value is the expected value (e.g. "mycompany.com").

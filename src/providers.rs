@@ -51,7 +51,30 @@ pub fn tenant_slices(entries: &HashMap<String, TenantConfigEntry>) -> Vec<Tenant
         })
         .collect();
     slices.sort_by(|a, b| a.tenant.cmp(&b.tenant));
+    warn_on_tid_matchers(&slices);
     slices
+}
+
+/// Warn about each tenant claim matcher keyed on `tid`.
+///
+/// `tid` is kernel's claim since tacplus 2.6.16 (tacplus#284, kernel#32): the
+/// tid of the token's own tenant. Kernel keeps the IdP's `tid` (Entra's
+/// directory) as `origin_tid` (kernel#79), and a re-auth hands OPA the claims
+/// read back off the Schematic token (`reauth_claims`), which never carry the
+/// directory's `tid`, so a `tid` matcher routes the fresh sign-in and not the
+/// re-auth. OPA applies the matchers, not oauth, so oauth cannot refuse one:
+/// it says so at every load, and the slice is read as before.
+fn warn_on_tid_matchers(slices: &[TenantSlice]) {
+    for s in slices {
+        for m in s.config.claim_matchers.iter().filter(|m| m.claim_key == "tid") {
+            warn!(
+                tenant = %s.tenant,
+                provider_issuer_url = %m.provider_issuer_url,
+                "claim matcher on \"tid\" never matches a re-auth: tid is kernel's claim, \
+                 match an Entra directory on \"origin_tid\""
+            );
+        }
+    }
 }
 
 /// The tenant's own name, without the namespace form ("/tenants/acme", "/acme").
@@ -280,7 +303,7 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use oauth_model::types::generated::tenant_config::tenant_config::TenantConfig;
-    use oauth_model::types::services::oauth::oauth::AppleSignIn;
+    use oauth_model::types::services::oauth::oauth::{AppleSignIn, ClaimMatcher};
 
     const WEBAPP: &str = "https://console.example/";
     const P8: &str = "-----BEGIN PRIVATE KEY-----";
@@ -544,5 +567,39 @@ mod tests {
         .collect();
         let got: Vec<String> = tenant_slices(&entries).into_iter().map(|s| s.tenant).collect();
         assert_eq!(got, ["/tenants/acme", "/tenants/keyed", "/tenants/zeta"]);
+    }
+
+    /// A claim matcher on `tid` is warned about at load, naming `origin_tid`,
+    /// and its slice still loads; one on `origin_tid` is not.
+    #[test]
+    fn a_tid_claim_matcher_is_warned_about_at_load() {
+        const ENTRA: &str = "https://login.microsoftonline.com/common/v2.0";
+        let matcher = |key: &str| ClaimMatcher {
+            provider_issuer_url: ENTRA.to_string(),
+            claim_key: key.to_string(),
+            claim_value: "9188040d-6c67-4c5b-b112-36a304b66dad".to_string(),
+        };
+        let entry = |name: &str, key: &str| TenantConfigEntry {
+            tenant_name: name.to_string(),
+            config: Some(TenantConfig {
+                oauth: Some(OAuthTenantConfig { claim_matchers: vec![matcher(key)], ..Default::default() }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        let tid: HashMap<String, TenantConfigEntry> =
+            [("/tenants/contoso".to_string(), entry("/tenants/contoso", "tid"))].into_iter().collect();
+        let (got, log) = logs(|| tenant_slices(&tid));
+        assert_eq!(got.len(), 1);
+        assert!(log.contains("WARN"), "{log}");
+        assert!(log.contains("tenant=/tenants/contoso"), "{log}");
+        assert!(log.contains("origin_tid"), "{log}");
+
+        let origin: HashMap<String, TenantConfigEntry> =
+            [("/tenants/contoso".to_string(), entry("/tenants/contoso", "origin_tid"))].into_iter().collect();
+        let (got, log) = logs(|| tenant_slices(&origin));
+        assert_eq!(got.len(), 1);
+        assert!(log.is_empty(), "{log}");
     }
 }
