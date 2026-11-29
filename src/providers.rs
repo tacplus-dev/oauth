@@ -578,6 +578,7 @@ mod tests {
             provider_issuer_url: ENTRA.to_string(),
             claim_key: key.to_string(),
             claim_value: "9188040d-6c67-4c5b-b112-36a304b66dad".to_string(),
+            ..Default::default()
         };
         let entry = |name: &str, key: &str| TenantConfigEntry {
             tenant_name: name.to_string(),
