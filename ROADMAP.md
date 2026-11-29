@@ -11,6 +11,7 @@ Offers fleet-wide providers plus each tenant's IdPs from its config slice. Unrel
 - Tenant providers: a deleted tenant leaves nothing behind (#11)
 - `gates` recipe in the justfile (#10; a `gates` recipe is already on main since b6e6a36)
 - Sign in with Microsoft without a client secret: a kernel-issued client assertion trusted by an Entra federated credential (#41; kernel#27; Jody 2026-11-28). Hub, on its recommendation with Jody's standing agreement (tp-act-on-recommendations), 2026-11-27.
+- Inherited (looper#264): ClaimMatcher: name origin_tid for an Entra directory; refuse or warn on a tid matcher (kernel#79) (#42), the other half of tacplus-dev/kernel#79, which a ROADMAP.md links and Jody approved; its approval came with it. The looper, 2026-11-29.
 
 ## Later
 - Release: tag from v0.1.0 and publish the image (#5; blocked on tacplus-dev/looper#12)
