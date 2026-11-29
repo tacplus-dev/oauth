@@ -1,8 +1,8 @@
 # State: oauth
 
-Overwritten to stay current (loopers and agents). Last updated: 2026-11-29 by looper (#42).
+Overwritten to stay current (loopers and agents). Last updated: 2026-11-29 by looper (#43).
 
-- **Version / line:** 0.2.0 on main (line 0.2, the minor release of #41's federated client auth; v0.1.11 the last 0.1 tag, #40); tacplus floor 2.6, pinned to 2.6.16 in tacplus.lock (gates pass on 2.6.16)
+- **Version / line:** 0.2.0 on main (line 0.2, the minor release of #41's federated client auth; v0.1.11 the last 0.1 tag, #40); tacplus floor 2.6, pinned to 2.6.17 and its build image in tacplus.lock (gates pass on 2.6.17, #43; no release/0.1 branch, so the relock ships with 0.2.0's first tag, not a 0.1 patch)
 - **Works:** OAuth2/OIDC browser flows (Google, Microsoft Entra, Apple form_post, any OIDC IdP) and CLI/device
   token brokering, kernel minting the tokens; fleet-wide providers plus each tenant's IdPs from its kernel config
   slice (#2), rebuilt on every snapshot, nothing of a deleted tenant kept; sign-in state names its provider by a
