@@ -16,6 +16,7 @@ use oauth_model::types::services::kernel::kernel::TenantConfigEntry;
 use oauth_model::types::services::oauth::oauth::{
     ClientAuth, Config, OAuthProvider, OAuthTenantConfig, ProviderConfig,
 };
+use oauth_model::types::sys::signin::signin::{Domain, DomainState, IdpProtocol, OidcIdp};
 
 /// `ListProvidersResponse.providers`' `assert_max_size`. The generated server
 /// validates responses, so a list past it would fail ListProviders for
@@ -108,12 +109,16 @@ fn client_key<'a>(issuer: &'a str, client_id: &'a str) -> (&'a str, &'a str) {
     (issuer.trim_end_matches('/'), client_id)
 }
 
-/// Whose a provider is: the operator's fleet-wide list, or a tenant's slice.
+/// Whose a provider is: the operator's fleet-wide list, a tenant's slice, or
+/// a tenant's authorized sign-in IdP (`OAuthTenantConfig.signin.idp`), which is
+/// never listed and is reached only through a registered domain.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ProviderOwner {
     Fleet,
     Tenant(String),
+    #[serde(rename = "idp")]
+    TenantIdp(String),
 }
 
 /// The stable name of a provider: its owner and client. A sign-in state names
@@ -174,6 +179,81 @@ fn tenant_provider(tenant: &str, p: &OAuthProvider, redirect_prefixes: &[String]
     }
 }
 
+/// A tenant's authorized sign-in IdP as the service's provider type, or why
+/// it is not offered.
+///
+/// Generated validation already refuses a SAML IdP and a configuration without
+/// `subject_non_reassignable` when kernel stores the slice; they are checked
+/// again here, as the slice is read, so that nothing but an OIDC IdP whose
+/// tenant vouched for its subject is ever offered. Its redirect allowlist is
+/// the operator's, as a tenant provider's is.
+fn signin_idp_provider(
+    tenant: &str,
+    idp: &OidcIdp,
+    client_secret: &str,
+    redirect_prefixes: &[String],
+) -> Result<ProviderConfig, String> {
+    if idp.protocol != IdpProtocol::Oidc as i32 {
+        return Err("its protocol is not OIDC".to_string());
+    }
+    if !idp.subject_non_reassignable {
+        return Err("it does not declare subject_non_reassignable".to_string());
+    }
+    if idp.subject_claim.is_empty() {
+        return Err("it names no subject_claim".to_string());
+    }
+    if idp.multi_tenant && idp.idp_tenant.is_empty() {
+        return Err("it is multi_tenant without an idp_tenant".to_string());
+    }
+    if client_secret.is_empty() {
+        return Err("signin_idp_client_secret is empty".to_string());
+    }
+    let p = OAuthProvider {
+        enable: true,
+        issuer_url: idp.issuer.clone(),
+        client_id: idp.client_id.clone(),
+        client_secret: client_secret.to_string(),
+        ..Default::default()
+    };
+    Ok(tenant_provider(tenant, &p, redirect_prefixes))
+}
+
+/// The (issuer, IdP tenant) a tenant's sign-in IdP authorizes: one belongs to
+/// one tenant. A single-tenant IdP's is its issuer alone.
+fn idp_authority(idp: &OidcIdp) -> (String, String) {
+    let tenant = if idp.multi_tenant { idp.idp_tenant.to_ascii_lowercase() } else { String::new() };
+    (idp.issuer.trim_end_matches('/').to_string(), tenant)
+}
+
+/// Whether a tenant's registered `domain` serves the domain a person typed,
+/// at `now` (unix seconds).
+///
+/// Only a registered domain serves: VERIFIED, or LAPSED for less than
+/// `lapse_grace_seconds` (after that it is unregistered); a PENDING one is
+/// not enforced and serves nothing. It serves its own name and, with
+/// `include_subdomains`, every name under it, matched at a label boundary.
+/// Both are compared ASCII-lowercased, without a trailing dot.
+pub fn domain_serves(domain: &Domain, typed: &str, now: i64, lapse_grace_seconds: i64) -> bool {
+    let registered = match DomainState::try_from(domain.state) {
+        Ok(DomainState::Verified) => true,
+        Ok(DomainState::Lapsed) => domain.lapsed_at > 0 && now < domain.lapsed_at.saturating_add(lapse_grace_seconds),
+        _ => false,
+    };
+    if !registered {
+        return false;
+    }
+    let name = domain.name.trim_end_matches('.').to_ascii_lowercase();
+    let typed = typed.trim_end_matches('.').to_ascii_lowercase();
+    if name.is_empty() {
+        return false;
+    }
+    typed == name
+        || (domain.include_subdomains
+            && typed.len() > name.len()
+            && typed.ends_with(&name)
+            && typed.as_bytes()[typed.len() - name.len() - 1] == b'.')
+}
+
 /// The providers the service offers, each with its key: `cfg.providers`, at
 /// their own indexes, then each tenant slice's.
 ///
@@ -210,7 +290,7 @@ pub fn effective_providers(
 
     let slices: Vec<&TenantSlice> = slices
         .iter()
-        .filter(|s| s.config.providers.iter().any(|p| p.enable))
+        .filter(|s| s.config.providers.iter().any(|p| p.enable) || signin_idp(&s.config).is_some())
         .filter(|s| {
             let people = tenant_label(&s.tenant) == PEOPLE_TENANT;
             if people {
@@ -237,6 +317,8 @@ pub fn effective_providers(
         owners.insert((iss.to_string(), id.to_string()), None);
     }
     let mut listed = providers.iter().filter(|(_, p)| p.enable).count();
+    // Who holds each (issuer, IdP tenant) of a sign-in IdP.
+    let mut authorities: HashMap<(String, String), String> = HashMap::new();
 
     for slice in slices {
         let tenant = slice.tenant.as_str();
@@ -292,8 +374,42 @@ pub fn effective_providers(
         }
         let owner = ProviderOwner::Tenant(tenant.to_string());
         providers.extend(accepted.into_iter().map(|a| (ProviderKey::new(owner.clone(), &a), a)));
+
+        // The tenant's authorized sign-in IdP, unlisted, so not bounded by
+        // the list.
+        let Some(idp) = signin_idp(&slice.config) else { continue };
+        let candidate =
+            match signin_idp_provider(tenant, idp, &slice.config.signin_idp_client_secret, &cfg.tenant_redirect_uri_prefixes) {
+                Ok(c) => c,
+                Err(why) => {
+                    error!(tenant = %tenant, issuer = %idp.issuer, "tenant sign-in IdP not offered: {why}");
+                    continue;
+                }
+            };
+        let (iss, id) = client_key(&candidate.issuer, &candidate.client_id);
+        let key = (iss.to_string(), id.to_string());
+        if let Some(owner) = owners.get(&key) {
+            warn!(tenant = %tenant, owner = ?owner, issuer = %candidate.issuer, client_id = %candidate.client_id,
+                "tenant sign-in IdP refused: another provider has the same issuer and client_id");
+            continue;
+        }
+        let authority = idp_authority(idp);
+        if let Some(owner) = authorities.get(&authority) {
+            warn!(tenant = %tenant, owner = %owner, issuer = %idp.issuer, idp_tenant = %idp.idp_tenant,
+                "tenant sign-in IdP refused: another tenant authorized the same issuer and IdP tenant");
+            continue;
+        }
+        owners.insert(key, Some(tenant.to_string()));
+        authorities.insert(authority, tenant.to_string());
+        let owner = ProviderOwner::TenantIdp(tenant.to_string());
+        providers.push((ProviderKey::new(owner, &candidate), candidate));
     }
     providers
+}
+
+/// A slice's authorized sign-in IdP, if it names one.
+pub fn signin_idp(config: &OAuthTenantConfig) -> Option<&OidcIdp> {
+    config.signin.as_ref()?.idp.as_ref()
 }
 
 #[cfg(test)]
@@ -304,6 +420,7 @@ mod tests {
 
     use oauth_model::types::generated::tenant_config::tenant_config::TenantConfig;
     use oauth_model::types::services::oauth::oauth::{AppleSignIn, ClaimMatcher};
+    use oauth_model::types::sys::signin::signin::Tenant as SigninTenant;
 
     const WEBAPP: &str = "https://console.example/";
     const P8: &str = "-----BEGIN PRIVATE KEY-----";
@@ -602,5 +719,152 @@ mod tests {
         let (got, log) = logs(|| tenant_slices(&origin));
         assert_eq!(got.len(), 1);
         assert!(log.is_empty(), "{log}");
+    }
+
+    const ENTRA: &str = "https://login.microsoftonline.com/0b1c2d3e-0000-4000-8000-000000000001/v2.0";
+
+    pub(crate) fn oidc_idp(issuer: &str, client_id: &str) -> OidcIdp {
+        OidcIdp {
+            protocol: IdpProtocol::Oidc as i32,
+            issuer: issuer.to_string(),
+            client_id: client_id.to_string(),
+            subject_claim: "sub".to_string(),
+            subject_non_reassignable: true,
+            ..Default::default()
+        }
+    }
+
+    fn idp_slice(tenant: &str, idp: OidcIdp) -> TenantSlice {
+        TenantSlice {
+            tenant: tenant.to_string(),
+            config: OAuthTenantConfig {
+                signin: Some(SigninTenant { idp: Some(idp), ..Default::default() }),
+                signin_idp_client_secret: format!("{tenant}-idp-secret"),
+                ..Default::default()
+            },
+        }
+    }
+
+    /// A tenant's authorized OIDC IdP is offered with its key's owner the
+    /// tenant's sign-in IdP, its secret from the slice and the operator's
+    /// allowlist, after the tenant's own listed providers.
+    #[test]
+    fn a_tenants_signin_idp_is_offered_as_its_own_kind() {
+        let mut acme = idp_slice("/tenants/acme", oidc_idp("https://idp.acme.example", "acme-signin"));
+        acme.config.providers = vec![tenant_idp("https://okta.acme.example", "acme-listed")];
+        let got = effective_providers(&config(vec![fleet("Google", "https://accounts.google.com")]), &[acme], "");
+        let owners: Vec<&ProviderOwner> = got.iter().map(|(k, _)| &k.owner).collect();
+        assert_eq!(
+            owners,
+            [
+                &ProviderOwner::Fleet,
+                &ProviderOwner::Tenant("/tenants/acme".to_string()),
+                &ProviderOwner::TenantIdp("/tenants/acme".to_string()),
+            ]
+        );
+        let (key, p) = &got[2];
+        assert_eq!(key.issuer, "https://idp.acme.example");
+        assert_eq!(key.client_id, "acme-signin");
+        assert!(p.enable);
+        assert_eq!(p.client_secret, "/tenants/acme-idp-secret");
+        assert_eq!(p.allowed_redirect_uri_prefixes, [WEBAPP]);
+    }
+
+    /// OIDC only, a declared non-reassignable subject, a multi-tenant IdP's
+    /// exact IdP tenant and a client secret, or the IdP is not offered.
+    #[test]
+    fn a_signin_idp_that_is_not_usable_is_not_offered() {
+        let mut saml = oidc_idp("https://saml.example", "c");
+        saml.protocol = IdpProtocol::Saml as i32;
+        let mut reassignable = oidc_idp("https://re.example", "c");
+        reassignable.subject_non_reassignable = false;
+        let mut any_org = oidc_idp("https://login.microsoftonline.com/organizations/v2.0", "c");
+        any_org.multi_tenant = true;
+        let mut no_secret = idp_slice("/tenants/d", oidc_idp("https://nosecret.example", "c"));
+        no_secret.config.signin_idp_client_secret.clear();
+        let slices = [
+            idp_slice("/tenants/a", saml),
+            idp_slice("/tenants/b", reassignable),
+            idp_slice("/tenants/c", any_org),
+            no_secret,
+        ];
+        let (got, log) = logs(|| effective_providers(&config(vec![]), &slices, ""));
+        assert!(got.is_empty(), "{got:?}");
+        for why in [
+            "its protocol is not OIDC",
+            "does not declare subject_non_reassignable",
+            "multi_tenant without an idp_tenant",
+            "signin_idp_client_secret is empty",
+        ] {
+            assert!(log.contains(why), "{why}: {log}");
+        }
+    }
+
+    /// One (issuer, IdP tenant) belongs to one tenant: a second tenant naming
+    /// it is refused, while the same multi-tenant issuer with another IdP
+    /// tenant is another tenant's to authorize.
+    #[test]
+    fn one_issuer_and_idp_tenant_belong_to_one_tenant() {
+        let entra = |client: &str, idp_tenant: &str| {
+            let mut i = oidc_idp(ENTRA, client);
+            i.multi_tenant = true;
+            i.idp_tenant = idp_tenant.to_string();
+            i.subject_claim = "oid".to_string();
+            i
+        };
+        let slices = [
+            idp_slice("/tenants/acme", entra("acme-app", "0b1c2d3e-0000-4000-8000-000000000001")),
+            idp_slice("/tenants/evil", entra("evil-app", "0B1C2D3E-0000-4000-8000-000000000001")),
+            idp_slice("/tenants/beta", entra("beta-app", "0b1c2d3e-0000-4000-8000-000000000002")),
+        ];
+        let (got, log) = logs(|| effective_providers(&config(vec![]), &slices, ""));
+        let tenants: Vec<&ProviderOwner> = got.iter().map(|(k, _)| &k.owner).collect();
+        assert_eq!(
+            tenants,
+            [&ProviderOwner::TenantIdp("/tenants/acme".to_string()), &ProviderOwner::TenantIdp("/tenants/beta".to_string())]
+        );
+        assert!(log.contains("tenant=/tenants/evil owner=/tenants/acme"), "{log}");
+    }
+
+    /// A sign-in IdP cannot take a fleet-wide provider's client.
+    #[test]
+    fn a_signin_idp_cannot_shadow_a_fleet_wide_provider() {
+        let slices = [idp_slice("/tenants/acme", oidc_idp("https://accounts.google.com/", "fleet-client"))];
+        let (got, log) = logs(|| effective_providers(&config(vec![fleet("Google", "https://accounts.google.com")]), &slices, ""));
+        assert_eq!(got.len(), 1);
+        assert!(log.contains("same issuer and client_id"), "{log}");
+    }
+
+    fn domain(name: &str, state: DomainState, include_subdomains: bool) -> Domain {
+        Domain { name: name.to_string(), state: state as i32, include_subdomains, ..Default::default() }
+    }
+
+    #[test]
+    fn only_a_registered_domain_serves() {
+        let now = 1_800_000_000;
+        assert!(domain_serves(&domain("acme.example", DomainState::Verified, false), "acme.example", now, 60));
+        assert!(!domain_serves(&domain("acme.example", DomainState::Pending, false), "acme.example", now, 60));
+        assert!(!domain_serves(&domain("acme.example", DomainState::Unspecified, false), "acme.example", now, 60));
+        let mut lapsed = domain("acme.example", DomainState::Lapsed, false);
+        lapsed.lapsed_at = now - 59;
+        assert!(domain_serves(&lapsed, "acme.example", now, 60), "within its grace");
+        lapsed.lapsed_at = now - 60;
+        assert!(!domain_serves(&lapsed, "acme.example", now, 60), "past its grace");
+        lapsed.lapsed_at = 0;
+        assert!(!domain_serves(&lapsed, "acme.example", now, 60), "lapsed with no time");
+    }
+
+    #[test]
+    fn subdomains_match_at_a_label_boundary_and_case_is_ignored() {
+        let now = 1_800_000_000;
+        let exact = domain("Acme.Example", DomainState::Verified, false);
+        assert!(domain_serves(&exact, "acme.example.", now, 0));
+        assert!(!domain_serves(&exact, "eng.acme.example", now, 0), "no subdomains without include_subdomains");
+        let tree = domain("acme.example", DomainState::Verified, true);
+        assert!(domain_serves(&tree, "acme.example", now, 0));
+        assert!(domain_serves(&tree, "ENG.acme.example", now, 0));
+        assert!(!domain_serves(&tree, "notacme.example", now, 0));
+        assert!(!domain_serves(&tree, "acme.example.evil", now, 0));
+        assert!(!domain_serves(&tree, "example", now, 0));
     }
 }

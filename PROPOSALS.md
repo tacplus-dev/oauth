@@ -94,5 +94,24 @@ the looper then marks it `promoted` or `declined` here with the date.
   tested"); kernel#27 already plans RS256 for external audiences "if the clouds require it". If Entra refuses
   the ES256 assertion (an `invalid_client` on the token exchange, logged with its AADSTS code), RS256 for the
   `api://AzureADTokenExchange` audience is kernel#27's to add; oauth sends whatever kernel mints, unchanged.
+- **Registered domains can be enumerated through AuthorizeSignInDomain** (2026-12-01, #15): the lookup answers only
+  "continue" or "not registered" and never names the tenant, and it is rate-limited per domain (a burst of 5, then 1 a
+  minute) and in total (10 a second), but within those limits anyone can learn which domains are registered. The panel
+  (SYNTHESIS.md point 11) says writing that down is a decision. Proposal: Jody records it as accepted, or asks for a
+  stronger limit (per client address, which oauth does not see behind the gateway today).
+- **A Google Workspace tenant's `idp_tenant` is matched against `hd`** (2026-12-01, #15): signin.OidcIdp says
+  `idp_tenant` is the Workspace "customer", but a Google id_token carries no customer id, only `hd` (the primary
+  domain). oauth matches a multi-tenant IdP's proof on `tid` (Entra) or, without one, `hd`, so a Workspace tenant must
+  set `idp_tenant` to its `hd` domain. Proposal: say so in tacplus's signin.proto comment (tacplus-dev/tacplus), or add
+  a field naming which claim holds the IdP tenant.
+- **A tenant sign-in IdP authenticates with a client secret only** (2026-12-01, #15): signin.OidcIdp has no client
+  credential, so its secret is `OAuthTenantConfig.signin_idp_client_secret` (the secrets overlay, as
+  `OAuthProvider.client_secret`). Proposal: a federated client assertion (as #41 for a fleet-wide Entra provider) or
+  private_key_jwt, so a tenant's IdP needs no secret either.
+- **The binding step's browser half** (2026-12-01, #15): oauth seals each leg's transaction id in `state`, checks the
+  leg's nonce and the personal leg's `auth_time`, stamps `signin_leg`, `signin_transaction_id` and `signin_tenant` on
+  the claims kernel mints from (tacplus-dev/kernel#26 consumes them), and echoes the transaction in CallbackResponse.
+  The cookie that binds the transaction to the browser, the confirmation screen naming both identities and the "show
+  the IdP's host before redirecting" step are the webapp's: no repository of tacplus-dev holds that work yet.
 
 ## Promoted / declined
