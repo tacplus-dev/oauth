@@ -142,4 +142,4 @@ lang:
             toml: 0.8.22
             tokio-test: 0.4.4
             webpki-roots: 0.26.8
-            x509-cert: 0.2.5
+            x509-cert: 0.3.0
