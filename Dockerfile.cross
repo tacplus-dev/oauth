@@ -1,7 +1,7 @@
 # Multi-stage build: compile Rust for linux/arm64, then create runtime image.
 # Used for local development builds. Every base is pinned by digest, as in the
 # release Dockerfile (#36).
-FROM --platform=linux/arm64 rust:trixie@sha256:e84068000361bf3d4a5ba2b7647f62893528b1eb9f847d7a23b493f5ce8ea254 AS builder
+FROM --platform=linux/arm64 rust:trixie@sha256:a089a104fd16213868771886c1975112d67643045402da01cdce676090f1bd44 AS builder
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     pkg-config \
