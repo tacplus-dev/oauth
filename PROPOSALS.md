@@ -106,5 +106,12 @@ the looper then marks it `promoted` or `declined` here with the date.
   inventory's `chrono`, `prost-wkt-types` and `serde_yaml` pins are unused (tacplus USER.md, "Moving a Rust
   service to 2.7"; serde-saphyr replaced serde_yaml, tacplus#320). They stay out of the generated workspace, so
   this is tidiness only.
+- **Chassis x509: a self-signed CA in one call** (2026-11-14, #26): the oidc TLS tests now issue their
+  certificates at run time with the chassis signer, but `ImmutableCertChain::self_sign` never sets `is_ca`, so the
+  test root takes two steps (a self-signed bootstrap cert that issues the CA cert over the same key), and
+  `X509CertRequest` has no IP SANs. Proposal for tacplus-dev/tacplus: `self_sign` taking `is_ca` (Go/Java parity
+  permitting), so any service's tests can make a CA directly.
+- **Cargo.toml: drop `dashmap`** (2026-12-02, #26): cargo warns `unused dependency dashmap` on every build (no
+  `dashmap` in src/); tidiness only.
 
 ## Promoted / declined
