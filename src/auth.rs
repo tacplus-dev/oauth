@@ -387,9 +387,9 @@ fn form_post_redirect(
 ///
 /// Apple sends the name once and never in the id_token, so this login's mint is
 /// the only one that can carry it. A claim the id_token already has is kept.
-fn add_first_authorization_name(claims: &mut prost_wkt_types::Struct, payload: &StatePayload) {
-    let string_value = |s: &str| prost_wkt_types::Value {
-        kind: Some(prost_wkt_types::value::Kind::StringValue(s.to_string())),
+fn add_first_authorization_name(claims: &mut wkt::Struct, payload: &StatePayload) {
+    let string_value = |s: &str| wkt::Value {
+        kind: Some(wkt::value::Kind::StringValue(s.to_string())),
     };
     let full_name = [payload.given_name.as_deref(), payload.family_name.as_deref()]
         .into_iter()
@@ -418,11 +418,11 @@ fn add_first_authorization_name(claims: &mut prost_wkt_types::Struct, payload: &
 /// configured `.../common/v2.0`. A tenant claim matcher names the
 /// configured provider issuer, and matches on this claim. Inserted after the
 /// IdP claims, so an id_token carrying its own `provider_iss` cannot set it.
-fn add_provider_issuer(claims: &mut prost_wkt_types::Struct, provider: &ProviderConfig) {
+fn add_provider_issuer(claims: &mut wkt::Struct, provider: &ProviderConfig) {
     claims.fields.insert(
         "provider_iss".to_string(),
-        prost_wkt_types::Value {
-            kind: Some(prost_wkt_types::value::Kind::StringValue(provider.issuer.clone())),
+        wkt::Value {
+            kind: Some(wkt::value::Kind::StringValue(provider.issuer.clone())),
         },
     );
 }
@@ -438,8 +438,8 @@ fn add_provider_issuer(claims: &mut prost_wkt_types::Struct, provider: &Provider
 /// be `true` (Apple sends the string `"true"`). `email` itself is still
 /// forwarded as before. An IdP's own `email_domain` is always removed first, so
 /// an id_token cannot set it.
-fn add_email_domain(claims: &mut prost_wkt_types::Struct, email_verified_claim: &str) {
-    use prost_wkt_types::value::Kind;
+fn add_email_domain(claims: &mut wkt::Struct, email_verified_claim: &str) {
+    use wkt::value::Kind;
     claims.fields.remove("email_domain");
     let verified = !email_verified_claim.is_empty()
         || matches!(
@@ -460,7 +460,7 @@ fn add_email_domain(claims: &mut prost_wkt_types::Struct, email_verified_claim: 
     if let Some(domain) = domain.filter(|d| !d.is_empty()) {
         claims.fields.insert(
             "email_domain".to_string(),
-            prost_wkt_types::Value {
+            wkt::Value {
                 kind: Some(Kind::StringValue(domain)),
             },
         );
@@ -471,11 +471,11 @@ fn add_email_domain(claims: &mut prost_wkt_types::Struct, email_verified_claim: 
 /// external IDP token to avoid collision with Schematic claims.
 const WELL_KNOWN_JWT_CLAIMS: &[&str] = &["iss", "sub", "aud", "exp", "nbf", "iat", "jti", "nonce"];
 
-/// Recursively convert a serde_json::Value to a prost_wkt_types::Value.
+/// Recursively convert a serde_json::Value to a wkt::Value.
 /// Empty strings are dropped (return None). All other types are supported:
 /// booleans, numbers, strings, arrays, objects, and null.
-fn json_to_proto_value(val: &serde_json::Value) -> Option<prost_wkt_types::Value> {
-    use prost_wkt_types::value::Kind;
+fn json_to_proto_value(val: &serde_json::Value) -> Option<wkt::Value> {
+    use wkt::value::Kind;
     let kind = match val {
         serde_json::Value::Null => Kind::NullValue(0),
         serde_json::Value::Bool(b) => Kind::BoolValue(*b),
@@ -487,26 +487,26 @@ fn json_to_proto_value(val: &serde_json::Value) -> Option<prost_wkt_types::Value
             Kind::StringValue(s.clone())
         }
         serde_json::Value::Array(arr) => {
-            let values: Vec<prost_wkt_types::Value> =
+            let values: Vec<wkt::Value> =
                 arr.iter().filter_map(json_to_proto_value).collect();
             if values.is_empty() {
                 return None;
             }
-            Kind::ListValue(prost_wkt_types::ListValue { values })
+            Kind::ListValue(wkt::ListValue { values })
         }
         serde_json::Value::Object(_) => {
             // Objects are JSON-serialized; kernel can only store strings.
             Kind::StringValue(serde_json::to_string(val).ok()?)
         }
     };
-    Some(prost_wkt_types::Value { kind: Some(kind) })
+    Some(wkt::Value { kind: Some(kind) })
 }
 
-/// Build a prost_wkt_types::Struct from IDP token claims.
+/// Build a wkt::Struct from IDP token claims.
 /// Well-known JWT claims are prefixed with `origin_` to preserve the IDP's
 /// values without colliding with Schematic's own standard claims.
 /// All JSON value types are supported (strings, numbers, booleans, arrays, objects).
-fn build_claims_struct(payload: &HashMap<String, serde_json::Value>) -> Option<prost_wkt_types::Struct> {
+fn build_claims_struct(payload: &HashMap<String, serde_json::Value>) -> Option<wkt::Struct> {
     let mut fields = HashMap::new();
 
     for (key, val) in payload {
@@ -523,7 +523,7 @@ fn build_claims_struct(payload: &HashMap<String, serde_json::Value>) -> Option<p
     if fields.is_empty() {
         None
     } else {
-        Some(prost_wkt_types::Struct { fields })
+        Some(wkt::Struct { fields })
     }
 }
 
@@ -556,7 +556,7 @@ mod build_claims_struct_tests {
             .expect("nonce must be forwarded as origin_nonce");
         assert_eq!(
             origin_nonce.kind,
-            Some(prost_wkt_types::value::Kind::StringValue(
+            Some(wkt::value::Kind::StringValue(
                 "device-key-thumbprint".to_string()
             ))
         );
@@ -976,8 +976,8 @@ fn kernel_mint_status(e: tonic::Status) -> tonic::Status {
 /// login's. Kernel keeps the IdP's `tid` (Entra's directory) as `origin_tid`
 /// (kernel#79), which is forwarded with the other origin_ claims: on this path
 /// `origin_tid` is the directory's claim, and the one a ClaimMatcher names.
-fn reauth_claims(token: &token::Token, subject: &str) -> prost_wkt_types::Struct {
-    let mut fields: HashMap<String, prost_wkt_types::Value> = token
+fn reauth_claims(token: &token::Token, subject: &str) -> wkt::Struct {
+    let mut fields: HashMap<String, wkt::Value> = token
         .claims()
         .iter()
         .filter(|(k, _)| {
@@ -987,11 +987,11 @@ fn reauth_claims(token: &token::Token, subject: &str) -> prost_wkt_types::Struct
         .collect();
     fields.insert(
         "sub".to_string(),
-        prost_wkt_types::Value {
-            kind: Some(prost_wkt_types::value::Kind::StringValue(subject.to_string())),
+        wkt::Value {
+            kind: Some(wkt::value::Kind::StringValue(subject.to_string())),
         },
     );
-    prost_wkt_types::Struct { fields }
+    wkt::Struct { fields }
 }
 
 /// Build the kernel MintUserToken request for an IdP-brokered login.
@@ -1001,7 +1001,7 @@ fn reauth_claims(token: &token::Token, subject: &str) -> prost_wkt_types::Struct
 /// `Default` zero value is `AUTH_BROKER_KIND_UNSPECIFIED`, which never matches.
 fn idp_mint_request(
     subject: &str,
-    claims: prost_wkt_types::Struct,
+    claims: wkt::Struct,
     trace_id: &str,
 ) -> MintUserTokenRequest {
     MintUserTokenRequest {
@@ -1021,7 +1021,7 @@ fn idp_mint_request(
 fn complete_nonce_request(
     nonce: &str,
     subject: &str,
-    claims: prost_wkt_types::Struct,
+    claims: wkt::Struct,
     trace_id: &str,
 ) -> CliTokenBrokerRequest {
     CliTokenBrokerRequest {
@@ -1231,14 +1231,14 @@ impl AuthHandler for AuthImpl {
             .to_string();
 
         // 6. Build claims struct from IDP token.
-        let mut claims = build_claims_struct(&id_claims).unwrap_or_else(|| prost_wkt_types::Struct {
+        let mut claims = build_claims_struct(&id_claims).unwrap_or_else(|| wkt::Struct {
             fields: HashMap::new(),
         });
         // Set azp (authorized party) — tokens minted via OAuth flow carry azp=oauth
         claims.fields.insert(
             "azp".to_string(),
-            prost_wkt_types::Value {
-                kind: Some(prost_wkt_types::value::Kind::StringValue(
+            wkt::Value {
+                kind: Some(wkt::value::Kind::StringValue(
                     "oauth".to_string(),
                 )),
             },
@@ -1248,8 +1248,8 @@ impl AuthHandler for AuthImpl {
         // so we re-inject the resolved subject (the IDP sub) as "sub".
         claims.fields.insert(
             "sub".to_string(),
-            prost_wkt_types::Value {
-                kind: Some(prost_wkt_types::value::Kind::StringValue(
+            wkt::Value {
+                kind: Some(wkt::value::Kind::StringValue(
                     subject.clone(),
                 )),
             },
@@ -1898,7 +1898,7 @@ mod broker_kind_tests {
     fn the_mint_request_names_the_idp_broker_kind() {
         let req = idp_mint_request(
             "subject-opaque-id",
-            prost_wkt_types::Struct {
+            wkt::Struct {
                 fields: HashMap::new(),
             },
             "trace-1",
@@ -2476,7 +2476,7 @@ mod apple_signin_tests {
     use crate::apple::tests::{p8_verifier, TEST_P8_PEM};
     use crate::providers::ProviderOwner;
     use oauth_model::types::services::oauth::oauth::AppleSignIn;
-    use prost_wkt_types::value::Kind;
+    use wkt::value::Kind;
     use serde_json::json;
     use std::sync::Mutex;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -2694,7 +2694,7 @@ mod apple_signin_tests {
         serde_urlencoded::from_str(url.split_once('?').map(|(_, q)| q).unwrap_or("")).unwrap()
     }
 
-    fn string_claim<'a>(claims: &'a prost_wkt_types::Struct, k: &str) -> Option<&'a str> {
+    fn string_claim<'a>(claims: &'a wkt::Struct, k: &str) -> Option<&'a str> {
         match claims.fields.get(k)?.kind.as_ref()? {
             Kind::StringValue(s) => Some(s.as_str()),
             _ => None,
@@ -2922,7 +2922,7 @@ mod apple_signin_tests {
         assert_eq!(string_claim(&claims, "name"), Some("Ada"));
         assert!(!claims.fields.contains_key("family_name"));
 
-        let mut empty = prost_wkt_types::Struct { fields: HashMap::new() };
+        let mut empty = wkt::Struct { fields: HashMap::new() };
         add_first_authorization_name(
             &mut empty,
             &StatePayload { given_name: None, ..payload },
@@ -3007,7 +3007,7 @@ mod entra_signin_tests {
     use crate::oidc::classify_token_error;
     use crate::providers::ProviderOwner;
     use oauth_model::types::services::oauth::oauth::ClientAuth;
-    use prost_wkt_types::value::Kind;
+    use wkt::value::Kind;
     use serde_json::json;
     use std::sync::Mutex;
     use tokio::io::AsyncWriteExt;
@@ -3211,7 +3211,7 @@ mod entra_signin_tests {
         serde_urlencoded::from_str(url.split_once('?').map(|(_, q)| q).unwrap_or("")).unwrap()
     }
 
-    fn string_claim<'a>(claims: &'a prost_wkt_types::Struct, k: &str) -> Option<&'a str> {
+    fn string_claim<'a>(claims: &'a wkt::Struct, k: &str) -> Option<&'a str> {
         match claims.fields.get(k)?.kind.as_ref()? {
             Kind::StringValue(s) => Some(s.as_str()),
             _ => None,
@@ -3645,7 +3645,7 @@ mod entra_signin_tests {
     /// MintCallbackTokens' claim steps for directory `tid`'s Entra id_token with `extra`
     /// claims: verify, the email gate, the forwarded claims, then the
     /// synthesized `provider_iss` and `email_domain`.
-    fn callback_claims(tid: &str, extra: &[(&str, serde_json::Value)]) -> prost_wkt_types::Struct {
+    fn callback_claims(tid: &str, extra: &[(&str, serde_json::Value)]) -> wkt::Struct {
         let provider = entra_provider("https://login.microsoftonline.com");
         let mut id_claims = verify(&entra_id_token(&issuer_for(tid), Some(tid), extra)).unwrap();
         drop_unverified_email(&mut id_claims, &provider.email_verified_claim, &provider.issuer_template);

@@ -1,6 +1,6 @@
 [package]
 name = "oauth"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2021"
 
 [dependencies]
@@ -12,7 +12,6 @@ futures = "0.3"
 hickory-resolver = "0.26"
 prost = "0.14"
 prost-types = "0.14"
-prost-wkt-types = "0.7"
 rand = "0.8"
 # rustls-tls-webpki-roots compiles the Mozilla root store INTO the binary and is
 # not optional: the runtime image (see Dockerfile) ships no /etc/ssl/certs, so
@@ -37,6 +36,9 @@ jwk = { path = "target/generated-sources/model/chassis/jwk" }
 token = { path = "target/generated-sources/model/chassis/token" }
 # Signs the Sign in with Apple client-secret JWT with the .p8 key (apple.rs).
 key = { path = "target/generated-sources/model/chassis/key" }
+# The well-known types the generated messages carry (Struct claims), tacplus 2.7's
+# chrono-free crate in place of prost-wkt-types (tacplus#862).
+wkt = { path = "target/generated-sources/model/chassis/wkt" }
 
 [dev-dependencies]
 # Server side of the TLS stack, used by the oidc TLS verification tests to stand
