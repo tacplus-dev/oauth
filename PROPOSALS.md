@@ -113,5 +113,10 @@ the looper then marks it `promoted` or `declined` here with the date.
   permitting), so any service's tests can make a CA directly.
 - **Cargo.toml: drop `dashmap`** (2026-12-02, #26): cargo warns `unused dependency dashmap` on every build (no
   `dashmap` in src/); tidiness only.
+- **tacplus: generate `rmcp = "3.9"` for the Rust model** (2026-11-11, #23): tacplus 2.6.1 generates
+  `rmcp = "3.4.1"` (a caret requirement) in the model's Cargo.toml, so a lock may keep 3.4.x–3.8.x, which carry
+  RUSTSEC-2026-0457, -0461 and -0462, until someone relocks by hand. #39's relock against 2.7.2 still kept 3.4.1;
+  oauth's Cargo.lock is relocked to 3.9.0 (#23, 2026-12-02);
+  a floor of 3.9 in the generator would make cargo move every such lock forward. That is a change in tacplus-dev/tacplus, not here.
 
 ## Promoted / declined
