@@ -1,0 +1,1 @@
+- 2026-12-02 looper issue Cargo.lock: rustix 1.1.4 is unsound (RUSTSEC-2026-0486); relock to 1.1.6 (#24)
