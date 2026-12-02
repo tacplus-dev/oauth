@@ -13,7 +13,9 @@ the looper then marks it `promoted` or `declined` here with the date.
   is 2.6 in tacplus.yaml, pinned to 2.6.1 and its build image by digest in tacplus.lock, but ROADMAP.md's "Now"
   line still says "Unreleased; tacplus floor 2.4" (v0.1.0 is tagged). #21 asks for that line to follow the floor;
   the looper may not change ROADMAP.md (its push is refused), so an agent changes it at Jody's request. Proposed:
-  "Released v0.1.x (source tags); tacplus floor 2.6, pinned 2.6.1 in tacplus.lock."
+  "Released v0.1.x (source tags); tacplus floor 2.6, pinned 2.6.1 in tacplus.lock." 2026-12-01 (#39): the floor
+  is now 2.7, pinned to 2.7.2; the line should read "Released v0.2.x (source tags); tacplus floor 2.7, pinned
+  2.7.2 in tacplus.lock."
 - **ROADMAP.md "Later" line: #5's blockers** (2026-11-13, #25): "Release: tag from v0.1.0 and publish the image
   (#5; blocked on tacplus-dev/looper#12)" names a blocker closed 2026-10-29; #5 now waits on
   tacplus-dev/looper#115 and tacplus-dev/looper#112 (its `Blocked-by:` lines). #25 fixes the same line in
@@ -94,5 +96,15 @@ the looper then marks it `promoted` or `declined` here with the date.
   tested"); kernel#27 already plans RS256 for external audiences "if the clouds require it". If Entra refuses
   the ES256 assertion (an `invalid_client` on the token exchange, logged with its AADSTS code), RS256 for the
   `api://AzureADTokenExchange` audience is kernel#27's to add; oauth sends whatever kernel mints, unchanged.
+- **tacplus floor 2.8** (2026-12-01, #39): v2.8.0 was released on 2026-12-01 (GitHub Latest) and `build:2.8.0`
+  is published, after #39 was written for 2.7. The floor follows the newest released line, so the next move is
+  2.8: `tacplus.yaml` to "2.8", `tacplus pin` to its newest patch, Cargo.lock relocked from a build. Left to the
+  nightly scan's finding of its own, so #39's 2.7 move ships as asked. 2026-12-02: v2.7.3 is released too, but
+  no `build:2.7.3` image is tagged yet (`build:2.7` moved to a new digest without it), so the pin stays 2.7.2 until
+  the nightly relock finds its image.
+- **dependencies.yaml: drop the pins nothing generated references** (2026-12-01, #39): since 2.7, the Rust
+  inventory's `chrono`, `prost-wkt-types` and `serde_yaml` pins are unused (tacplus USER.md, "Moving a Rust
+  service to 2.7"; serde-saphyr replaced serde_yaml, tacplus#320). They stay out of the generated workspace, so
+  this is tidiness only.
 
 ## Promoted / declined
