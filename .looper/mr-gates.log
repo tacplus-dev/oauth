@@ -1,0 +1,8 @@
+the local build of oauth f37f72d, the gates full on base 2bb6a35, in the build image it pins, on this looper VM: its full log is /var/lib/looper-cache/work/oauth/runs/20261203T030340Z-issue-30/builds/20261203T030435Z-159427248.log
+it is waiting for a build slot: all 2 of this looper VM's (LOOPER_VM_BUILDS) are taken: stratum#29 7bd9d64, eventbus#56 247f897
+[2026-12-03T03:14:36Z] waiting for the local build's verdict: running since 10m
+[2026-12-03T03:24:36Z] waiting for the local build's verdict: running since 20m
+[2026-12-03T03:34:36Z] waiting for the local build's verdict: running since 30m
+[2026-12-03T03:44:36Z] waiting for the local build's verdict: running since 40m
+[2026-12-03T03:54:36Z] waiting for the local build's verdict: running since 50m
+[2026-12-03T04:04:36Z] waiting for the local build's verdict: running since 1h
