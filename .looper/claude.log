@@ -1,0 +1,75 @@
+= init
+> Bash git status && git log --oneline -8 && git log --oneline main..HEAD; git diff --stat; cat security-exceptions.yaml; git tag --sort=-v:refname | head -5; git ls-remote --tags origin | tail -5
+< On branch looper/oauth-32 Your branch is ahead of 'origin/main-green' by 3 commits.   (use "git push" to publish your local commits)  Changes not staged for commit:   (use "git add <file>..." to update what will be committed)   (use "git restore <file>..." to discard changes in working directory) 	m...
+= thinking_tokens
+= thinking_tokens
+> Bash git diff; grep -n '<<<<<<<\|>>>>>>>' STATE.md; git log --oneline origin/looper/oauth-32 -5; git diff origin/main origin/looper/oauth-32 --stat; git ls-remote --tags origin | grep -c v0.2.[456]; grep -n '^version' Cargo.toml
+< diff --git a/STATE.md b/STATE.md index 73733ec..3211678 100644 --- a/STATE.md +++ b/STATE.md @@ -1,15 +1,25 @@  # State: oauth   +<<<<<<< HEAD +Overwritten to stay current (loopers and agents). Last updated: 2026-12-02 by looper (#32). + +- **Version / line:** 0.2.5 on main (line 0.2, from the minor...
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+> Bash git rev-parse origin/main origin/main-green HEAD; grep -n -A1 '^name = "oauth"' Cargo.lock; git show 1c4b784 --stat | head; git show c5197fb --stat|head -12
+< 04789c0f1a7d6e50f35d83e6d97d84ea2c48d648 2bb6a357047da7b5fc42723c286be0e0c2ab0676 04789c0f1a7d6e50f35d83e6d97d84ea2c48d648 1817:name = "oauth" 1818-version = "0.2.5" commit 1c4b784ea8a1fc1cad0c03f977862eb8c48af1de Author: tacplus looper (oauth#52) <looper-52@noreply.tacplus.dev> Date:   Thu Dec 3 02...
+Resolve: commit the exception, bump to 0.2.6, then STATE.md alone.
+> Bash git checkout origin/main -- STATE.md && git add security-exceptions.yaml && git commit -q -m "Except trivy DS-0026 (no HEALTHCHECK) for this repository's Dockerfiles (#32)  The hub decided (2026-11-17) a rule-wide exception: Kubernetes ignores a Dockerfile HEALTHCHECK (the pod's probes check health)...
+<  Cargo.lock | 2 +-  Cargo.toml | 2 +-  2 files changed, 2 insertions(+), 2 deletions(-) 1ec92f3 0.2.6 for the patch release of the DS-0026 exception (#32) a708287 Except trivy DS-0026 (no HEALTHCHECK) for this repository's Dockerfiles (#32) 04789c0 Merge pull request #56 from tacplus-dev/looper/mr-o...
+Now STATE.md: update the version line and add the DS-0026 note.
+> Bash python3 -I - <<'EOF' p='STATE.md'; s=open(p).read() s=s.replace("Last updated: 2026-12-02 by looper (#52).","Last updated: 2026-12-03 by looper (#32).",1) old="**Version / line:** 0.2.5 on main"; assert old in s s=s.replace(old,"**Version / line:** 0.2.6 on main",1) old="0.2.5 the patch of #52, tagg...
+<  STATE.md | 6 +++---  1 file changed, 3 insertions(+), 3 deletions(-) looper-trace: /var/lib/looper-cache/work/oauth/issues/32 verdict: pass (0 handlers, 0 findings) [2026-12-03T03:04:24Z] checkpoint of #32 (a step) pushed to looper/oauth-32:  6 files changed, 294 insertions(+), 5 deletions(-)
+> Bash nohup /usr/local/bin/repo-looper --repo oauth --issue 32 --land > /tmp/land32.log 2>&1 & echo $!
+< 3712371
+> ToolSearch {"query":"select:Monitor","max_results":1}
+< 
+> Bash while kill -0 3712371 2>/dev/null; do sleep 20; done; tail -30 /tmp/land32.log
+= background_tasks_changed
+= task_started
+< Command running in background with ID: b4nfxil70. Output is being written to: /var/lib/looper-cache/work/oauth/homes/looper-32/tmp/claude-61006/-var-lib-looper-cache-work-oauth-issues-32/5e8a62e4-8a52-432d-b950-c1e61670cef9/tasks/b4nfxil70.output. You will be notified when it completes. To check int...
+= task_updated
+= task_notification
+= background_tasks_changed
+> Bash sleep 5; tail -5 /tmp/land32.log
+= task_started
+= task_notification
+< [2026-12-03T03:04:27Z] nothing opened: your commits rebased onto main-green 2bb6a35, the last main the rolling check found green conflict in: Cargo.lock Cargo.toml. Rebase them yourself (git fetch origin && git rebase --onto 2bb6a35 04789c0), resolve them, verify, and --land again.
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+> Bash gh api repos/tacplus-dev/oauth/commits/04789c0f1a7d6e50f35d83e6d97d84ea2c48d648/status --jq '.state, (.statuses[]|"\(.context) \(.state) \(.target_url) \(.updated_at)")'; gh api repos/tacplus-dev/oauth/commits/2bb6a357047da7b5fc42723c286be0e0c2ab0676/status --jq '.state, (.statuses[]|"\(.context) \(...
+< pending success looper/rolling-check success 2026-12-02T15:33:28Z
+= thinking_tokens
+= thinking_tokens
+Status: the land's base, `main-green`, is still 2bb6a35 (pre-2.8 floor, where generate fails), and the rolling check hasn't judged main 04789c0 yet. I'll back off until it can.
+> Bash /usr/local/bin/repo-looper --repo oauth --issue 32 --wait-until 2026-12-03T09:00:00Z "Committed on looper/oauth-32 atop main 04789c0 (tacplus 2.8 floor): security-exceptions.yaml (DS-0026, hub decision, expires 2027-05-17), 0.2.6 bump (v0.2.4 #53, v0.2.5 #52 claimed), STATE.md alone last. --land exi...
+< [2026-12-03T03:04:53Z] checkpoint of #32 (waiting until 2026-12-03T09:00:00Z) pushed to looper/oauth-32:  6 files changed, 319 insertions(+), 5 deletions(-) [2026-12-03T03:04:53Z] #32 waits until 2026-12-03T09:00:00Z. Your run ends here: end your reply now. Its next run starts then, or sooner when s...
+No pull request is open yet. The fix is committed, but `--land` refused it with exit 3, so the run is waiting until 2026-12-03T09:00Z.
+
+**What's on `looper/oauth-32`:** I resolved the `STATE.md` merge conflict by rebuilding the work on top of main 04789c0, which has the tacplus 2.8 floor from #52. There are three commits:
+1. `security-exceptions.yaml` with the hub's DS-0026 exception (`decided_by: jodydadescott (hub)`, expires 2027-05-17). It covers every Dockerfile in the repository.
+2. The version goes to 0.2.6 in `Cargo.toml` and `Cargo.lock`, because v0.2.4 is taken by #53 and v0.2.5 by #52.
+3. `STATE.md` on its own, with the new version and the exception.
+
+**Why it waits:** `--land` rebases onto `main-green`, and that is still 2bb6a35. That base predates #52, so it still pins tacplus 2.7.2, where generate fails (#57), and its version numbers conflict with mine. The rolling check hasn't given main 04789c0 a status yet, so `main-green` can't move until it does. Rebasing onto 2bb6a35 would only repeat the last run's red build.
+
+**Left for the next run:**
+- Once `main-green` includes 04789c0, run `--land` again.
+- After the merge, and once `just gates` passes on main, tag `v0.2.6`.
+- Check that the next nightly report lists no new DS-0026.
+
+There are no release branches, so nothing needs a backport. This change touches no handlers, and `looper-trace check` passed (it found no handlers).
+= success: No pull request is open yet. The fix is committed, but `--land` refused it with exit 3, so the run is waiting until 2026-12-03T09:00Z.
+
+**What's on `looper/oauth-32`:** I resolved the `STATE.md` merge conflict by rebuilding the work on top of main 04789c0, which has the tacplus 2.8 floor from #52. There are three commits:
+1. `security-exceptions.yaml` with the hub's DS-0026 exception (`decided_by: jodydadescott (hub)`, expires 2027-05-17). It covers every Dockerfile in the repository.
+2. The version goes to 0.2.6 in `Cargo.toml` and `Cargo.lock`, because v0.2.4 is taken by #53 and v0.2.5 by #52.
+3. `STATE.md` on its own, with the new version and the exception.
+
+**Why it waits:** `--land` rebases onto `main-green`, and that is still 2bb6a35. That base predates #52, so it still pins tacplus 2.7.2, where generate fails (#57), and its version numbers conflict with mine. The rolling check hasn't given main 04789c0 a status yet, so `main-green` can't move until it does. Rebasing onto 2bb6a35 would only repeat the last run's red build.
+
+**Left for the next run:**
+- Once `main-green` includes 04789c0, run `--land` again.
+- After the merge, and once `just gates` passes on main, tag `v0.2.6`.
+- Check that the next nightly report lists no new DS-0026.
+
+There are no release branches, so nothing needs a backport. This change touches no handlers, and `looper-trace check` passed (it found no handlers).
+= usage: {"claude-opus-5-5":{"inputTokens":24,"outputTokens":4625,"cacheReadInputTokens":421064,"cacheCreationInputTokens":30622,"webSearchRequests":0,"costUSD":0.4217848,"contextWindow":1000000,"maxOutputTokens":128000,"thinkingTokens":889,"canonicalModel":"claude-opus-5-5","provider":"firstParty","costBasis":"list"}}
