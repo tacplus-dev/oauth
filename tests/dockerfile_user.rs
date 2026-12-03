@@ -5,7 +5,7 @@
 
 use std::path::Path;
 
-const DOCKERFILES: &[&str] = &["Dockerfile", "Dockerfile.cross"];
+const DOCKERFILES: &[&str] = &["Dockerfile"];
 
 /// The user the final stage of `text` runs as: its last `USER`, `None` for none (root).
 fn image_user(text: &str) -> Option<String> {

@@ -7,7 +7,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
-const DOCKERFILES: &[&str] = &["Dockerfile", "Dockerfile.cross"];
+const DOCKERFILES: &[&str] = &["Dockerfile"];
 
 /// The `FROM` lines of `text` that name an image not pinned by digest, after
 /// substituting the `ARG` defaults declared before them.
