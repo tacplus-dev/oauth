@@ -1,0 +1,70 @@
+= init
+> Bash git status && git log --oneline -5 && git diff --name-only --diff-filter=U; grep -n '<<<<<<<\|>>>>>>>\|=======' STATE.md; /usr/local/bin/repo-looper --repo oauth --issue-text 29 | tail -5
+< On branch looper/oauth-29 Your branch is ahead of 'origin/main-green' by 3 commits.   (use "git push" to publish your local commits)  Changes not staged for commit:   (use "git add/rm <file>..." to update what will be committed)   (use "git restore <file>..." to discard changes in working directory)...
+= thinking_tokens
+= thinking_tokens
+> Bash git fetch -q --tags origin; git tag --sort=-v:refname | head -3; git log --oneline -3 origin/main; git log --oneline -1 origin/main-green; sed -n 1,40p STATE.md; git diff --stat; grep -n '^version' Cargo.toml
+< v0.2.3 v0.2.2 v0.2.1 04789c0 Merge pull request #56 from tacplus-dev/looper/mr-oauth-52 efdede9 STATE.md: floor 2.8, secrets file, pin-project-lite 0.2.19, 0.2.5 (#52) 1c4b784 Move the tacplus floor to 2.8 and read secrets from its secrets file (#52) 2bb6a35 Merge pull request #55 from tacplus-dev/l...
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+> Bash git show origin/main:STATE.md > /tmp/state29.md && cp /tmp/state29.md STATE.md && grep -n 'Dockerfile.cross\|cross' STATE.md; git diff -- PROPOSALS.md PROVENANCE.md tests/; gh issue view 52 --repo tacplus-dev/oauth --json state,labels -q '.state,[.labels[].name]'; gh issue view 53 --repo tacplus-dev...
+< 5:- **Version / line:** 0.2.5 on main (line 0.2, from the minor release of #41's federated client auth; v0.1.11 the last 0.1 tag, #40; 0.2.1 the patch of #39; 0.2.2 the patch of #26; 0.2.3 the patch of #23; 0.2.4 the patch of #53, Dockerfile.cross's rust:trixie builder at its tag's current digest a0...
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+> Bash python3 -I - <<'EOF' p='STATE.md'; s=open(p).read() r=[("Last updated: 2026-12-02 by looper (#52).","Last updated: 2026-12-03 by looper (#29)."), ("0.2.4 the patch of #53, Dockerfile.cross's rust:trixie builder at its tag's current digest a089a104..., tagged once it lands; 0.2.5 the patch of #52, ta...
+< HISTORY.md:8:- 2026-10-29 looper issue Pins: Dockerfile.cross builder on rust:bookworm (Debian 12); the latest released line is trixie (13) (#14, a110c48) HISTORY.md:20:- 2026-11-25 looper issue Pinned images behind their lines: relock (Dockerfile.cross: rust:trixie → rust:trixie) (#37)  Dockerfile....
+Two commits (STATE.md alone last), then land.
+> Bash git add -A -- . ':!STATE.md' && git commit -q -F - <<'EOF' Delete Dockerfile.cross, which nothing builds (#29)  Its rust:trixie builder stage put 2709 findings (108 failing the policy) into the security checks, plus DS-0002 and DS-0026 on the file, while no workflow, recipe or script builds it: the ...
+< f4754f0 STATE.md: Dockerfile.cross deleted, in 0.2.5 (#29) f8b39b5 Delete Dockerfile.cross, which nothing builds (#29) 04789c0 Merge pull request #56 from tacplus-dev/looper/mr-oauth-52 [2026-12-03T03:04:42Z] checkpoint of #29 (a step) pushed to looper/oauth-29:  9 files changed, 509 insertions(+), ...
+> Bash /usr/local/bin/looper-trace check 2>&1 | tail -3; nohup /usr/local/bin/repo-looper --repo oauth --issue 29 --land > /tmp/land29.log 2>&1 & echo $!
+< looper-trace: /var/lib/looper-cache/work/oauth/issues/29 verdict: pass (0 handlers, 0 findings) 3846334
+> Bash for i in $(seq 1 58); do kill -0 3846334 2>/dev/null || break; sleep 10; done; tail -15 /tmp/land29.log
+= task_started
+= task_notification
+< [2026-12-03T03:04:46Z] the gates full (no gates.yaml) on your commits rebased onto main-green 2bb6a35, the last main the rolling check found green: a local build on this looper VM before the merge request opens (looper#250) [2026-12-03T03:05:52Z] checkpoint of #29 (merge request) pushed to looper/st...
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+> Bash ls -l /tmp/land29.log; whoami; kill -0 3846334 2>/dev/null && echo running || echo done; head -5 /tmp/land29.log
+< -rw-r--r-- 1 looper-29 looper-29 841 Dec  3 03:05 /tmp/land29.log looper-29 running [2026-12-03T03:04:46Z] the gates full (no gates.yaml) on your commits rebased onto main-green 2bb6a35, the last main the rolling check found green: a local build on this looper VM before the merge request opens (loop...
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+> Bash for i in $(seq 1 58); do kill -0 3846334 2>/dev/null || break; sleep 10; done; kill -0 3846334 2>/dev/null && echo still-running; ls -l /tmp/land29.log; tail -8 /tmp/land29.log; ls -t /var/lib/looper-cache/work/oauth/runs/20261203T030339Z-issue-29/ 2>/dev/null | head
+= task_started
+= task_notification
+< still-running -rw-r--r-- 1 looper-29 looper-29 841 Dec  3 03:05 /tmp/land29.log [2026-12-03T03:04:46Z] the gates full (no gates.yaml) on your commits rebased onto main-green 2bb6a35, the last main the rolling check found green: a local build on this looper VM before the merge request opens (looper#2...
+= thinking_tokens
+= thinking_tokens
+> Bash cd /var/lib/looper-cache/work/oauth/runs/20261203T030339Z-issue-29/ && tail -5 builds.log; tail -5 mr-gates.log
+< [2026-12-03T03:04:47Z] started a local build of oauth f27fc1b (the gates full) for its model: /var/lib/looper-cache/work/oauth/runs/20261203T030339Z-issue-29/builds/20261203T030446Z-671326365.log the local build of oauth f27fc1b, the gates full on base 2bb6a35, in the build image it pins, on this lo...
+= thinking_tokens
+= thinking_tokens
+The land is waiting for a build slot (the other two are busy). I'm polling its log in my run directory, since `/tmp/land29.log` was overwritten by another run that also runs as looper-29.
+> Bash for i in $(seq 1 58); do kill -0 3846334 2>/dev/null || break; sleep 10; done; kill -0 3846334 2>/dev/null && echo still-running; tail -4 /var/lib/looper-cache/work/oauth/runs/20261203T030339Z-issue-29/mr-gates.log
+= task_started
+= task_notification
+< still-running the local build of oauth f27fc1b, the gates full on base 2bb6a35, in the build image it pins, on this looper VM: its full log is /var/lib/looper-cache/work/oauth/runs/20261203T030339Z-issue-29/builds/20261203T030446Z-671326365.log it is waiting for a build slot: all 2 of this looper VM...
+> Bash B=/var/lib/looper-cache/work/oauth/runs/20261203T030339Z-issue-29/builds/20261203T030446Z-671326365.log; tail -5 $B; for i in $(seq 1 58); do kill -0 3846334 2>/dev/null || break; sleep 10; done; kill -0 3846334 2>/dev/null && echo still-running; tail -4 /var/lib/looper-cache/work/oauth/runs/2026120...
+= task_started
+= task_notification
+< still waiting for a build slot: 1509s so far still waiting for a build slot: 1569s so far still waiting for a build slot: 1629s so far still waiting for a build slot: 1690s so far still waiting for a build slot: 1751s so far still-running it is waiting for a build slot: all 2 of this looper VM's (LO...
+= thinking_tokens
+= thinking_tokens
+The build is 18th in the queue for this VM's build slots, so I'm still polling.
+> Bash B=/var/lib/looper-cache/work/oauth/runs/20261203T030339Z-issue-29/builds/20261203T030446Z-671326365.log; for i in $(seq 1 58); do kill -0 3846334 2>/dev/null || break; sleep 10; done; kill -0 3846334 2>/dev/null && echo still-running; tail -3 $B
+= task_started
+= task_notification
+< still-running still waiting for a build slot: 2777s so far still waiting for a build slot: 2838s so far still waiting for a build slot: 2899s so far
+> Bash B=/var/lib/looper-cache/work/oauth/runs/20261203T030339Z-issue-29/builds/20261203T030446Z-671326365.log; for i in $(seq 1 58); do kill -0 3846334 2>/dev/null || break; sleep 10; done; kill -0 3846334 2>/dev/null && echo still-running; grep 'in the queue' $B | tail -1; tail -3 $B
+= task_started
+= task_notification
+< still-running in the queue: 18 repositories ahead of it (fleet-seatrials, eventbus, llmproxy, onscreen, kernel, stratum, gateway, looper, cluster, cloud, tenantecho, mailbox, fleet-dev, messaging, registry, opa, operator, skipper) still waiting for a build slot: 3384s so far still waiting for a buil...
+You've hit your weekly limit · resets Dec 6, 3am (UTC)
+= success: You've hit your weekly limit · resets Dec 6, 3am (UTC)
+= usage: {"claude-opus-5-5":{"inputTokens":28,"outputTokens":5508,"cacheReadInputTokens":827439,"cacheCreationInputTokens":56031,"webSearchRequests":0,"costUSD":0.7240077999999999,"contextWindow":1000000,"maxOutputTokens":128000,"thinkingTokens":1877,"canonicalModel":"claude-opus-5-5","provider":"firstParty","costBasis":"list"}}
