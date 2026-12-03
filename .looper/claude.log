@@ -1,0 +1,125 @@
+= init
+= thinking_tokens
+= thinking_tokens
+> Bash git status --short && git log --oneline -5 && git log --oneline main..looper/oauth-5 2>/dev/null; git log --oneline origin/main -3; grep -n '<<<<<<<\|>>>>>>>\|=======' Cargo.toml Cargo.lock STATE.md | head -40
+<  M Cargo.lock  M Cargo.toml  M Dockerfile  M PROPOSALS.md  M README.md  M STATE.md ?? .github/workflows/release.yml ?? ci/ ?? tests/release.rs 04789c0 Merge pull request #56 from tacplus-dev/looper/mr-oauth-52 efdede9 STATE.md: floor 2.8, secrets file, pin-project-lite 0.2.19, 0.2.5 (#52) 1c4b784 Mo...
+= thinking_tokens
+= thinking_tokens
+> Bash sed -n 1,10p Cargo.toml; sed -n 1812,1825p Cargo.lock; sed -n 1,40p STATE.md
+< [package] name = "oauth" <<<<<<< HEAD version = "0.3.0" ======= version = "0.2.5" >>>>>>> origin/main edition = "2021"  [dependencies] dependencies = [  "autocfg", ]  [[package]] name = "oauth" <<<<<<< HEAD version = "0.3.0" ======= version = "0.2.5" >>>>>>> origin/main dependencies = [  "aes-gcm", ...
+> Bash git fetch -q --tags origin && git tag -l 'v*' --sort=v:refname | tr '\n' ' '; echo; gh issue view 22 --repo tacplus-dev/oauth --json state,title; gh issue view 57 --repo tacplus-dev/oauth --json state,title; gh issue view 52 --repo tacplus-dev/oauth --json state
+< v0.1.0 v0.1.1 v0.1.2 v0.1.3 v0.1.4 v0.1.5 v0.1.6 v0.1.7 v0.1.8 v0.1.9 v0.1.10 v0.1.11 v0.2.0 v0.2.1 v0.2.2 v0.2.3  {"state":"OPEN","title":"Release image runs as root: semgrep missing-user-entrypoint (HIGH) on Dockerfile:30 fails the build's security checks"} {"state":"OPEN","title":"main is red, no...
+Now resolve the three files.
+> Bash python3 - <<'EOF' import re for f in ["Cargo.toml","Cargo.lock"]:     s=open(f).read()     s=s.replace('<<<<<<< HEAD\nversion = "0.3.0"\n=======\nversion = "0.2.5"\n>>>>>>> origin/main\n','version = "0.3.0"\n')     assert '<<<<<<<' not in s     open(f,'w').write(s) EOF git diff --stat Cargo.toml Car...
+<  Cargo.lock | 2 +-  Cargo.toml | 2 +-  2 files changed, 2 insertions(+), 2 deletions(-)
+= thinking_tokens
+= thinking_tokens
+> Bash python3 - <<'EOF' s=open("STATE.md").read() lines=s.split('\n') # block 1 a=s.index('<<<<<<< HEAD\nOverwritten'); b=s.index('>>>>>>> origin/main\n',a)+len('>>>>>>> origin/main\n') blk1='''Overwritten to stay current (loopers and agents). Last updated: 2026-12-03 by looper (#5).  - **Version / line:*...
+< diff --git a/STATE.md b/STATE.md index 73733ec..16884d7 100644 --- a/STATE.md +++ b/STATE.md @@ -1,8 +1,8 @@  # State: oauth   -Overwritten to stay current (loopers and agents). Last updated: 2026-12-02 by looper (#52). +Overwritten to stay current (loopers and agents). Last updated: 2026-12-03 by l...
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+> Bash sed -i 's/v0.2.5, or the highest 0.2 tag until it is (line 0.2)/v0.2.5, or the highest 0.2 tag until it is tagged (line 0.2)/' STATE.md && mkdir -p /tmp/l5 && rustc --edition 2021 --test tests/release.rs -o /tmp/l5/release 2>&1 | tail -3 && /tmp/l5/release 2>&1 | tail -4
+< error: aborting due to 3 previous errors  /bin/bash: line 1: /tmp/l5/release: No such file or directory
+> Bash rustc --edition 2021 --test tests/release.rs -o /tmp/l5/release 2>&1 | grep -A5 '^error' | head -30
+< error: environment variable `CARGO_MANIFEST_DIR` not defined at compile time   --> tests/release.rs:12:15    | 12 |     Path::new(env!("CARGO_MANIFEST_DIR")).join("ci").join(name)    |               ^^^^^^^^^^^^^^^^^^^^^^^^^^    | -- error: environment variable `CARGO_TARGET_TMPDIR` not defined at c...
+> Bash CARGO_MANIFEST_DIR=$PWD CARGO_TARGET_TMPDIR=/tmp/l5 rustc --edition 2021 --test tests/release.rs -o /tmp/l5/release 2>&1 | tail -3 && /tmp/l5/release 2>&1 | tail -4
+<     versions_sort_as_numbers_not_text  test result: FAILED. 1 passed; 22 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+> Bash /tmp/l5/release --test-threads 1 2>&1 | grep -A8 -- '---- ' | head -30; ls -l ci/
+< ---- a_checkout_without_a_lock_cannot_be_gated stdout ----  thread 'a_checkout_without_a_lock_cannot_be_gated' (3834558) panicked at tests/release.rs:68:35: called `Result::unwrap()` on an `Err` value: Os { code: 20, kind: NotADirectory, message: "Not a directory" } note: run with `RUST_BACKTRACE=1`...
+= thinking_tokens
+= thinking_tokens
+Resolved the three conflicts (version stays 0.3.0, STATE.md merged); now re-running the release script tests locally with a clean temp dir.
+> Bash mkdir -p /tmp/l5/tmp && CARGO_MANIFEST_DIR=$PWD CARGO_TARGET_TMPDIR=/tmp/l5/tmp rustc --edition 2021 --test tests/release.rs -o /tmp/l5/rt 2>&1 | tail -3 && /tmp/l5/rt 2>&1 | tail -3
+< test result: ok. 23 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.19s
+23/23. Commit the change, then STATE.md alone.
+> Bash git add -A -- . ':!STATE.md' && git status --short && git commit -q -F - <<'EOF' Release by version tag: publish the image and the GitHub release (#5)  Fleets pin oauth by release line (tacplus-dev/tacplus#180), so a version tag must publish its image. .github/workflows/release.yml, on a vX.Y.Z tag,...
+< A  .github/workflows/release.yml M  Cargo.lock M  Cargo.toml M  Dockerfile M  PROPOSALS.md M  README.md  M STATE.md A  ci/release-gates.sh A  ci/release-image.sh A  ci/release-notes.sh A  ci/release-plan.sh A  ci/release-tags.sh A  ci/tacplus.sh A  tests/release.rs 35ffb8f STATE.md: release workflow...
+= thinking_tokens
+= thinking_tokens
+> Bash /usr/local/bin/looper-trace check 2>&1 | tail -5; /usr/local/bin/repo-looper --repo oauth --issue 5 --checkpoint "Rebased onto main 04789c0 (#56 merged), conflicts resolved (0.3.0), committed 5dcb601 + 35ffb8f STATE.md; tests/release.rs 23/23 standalone. Left: --land, then ask a member for the publi...
+< looper-trace: /var/lib/looper-cache/work/oauth/issues/5 verdict: pass (0 handlers, 0 findings) [2026-12-03T03:05:00Z] checkpoint of #5 (a step) pushed to looper/oauth-5:  16 files changed, 1382 insertions(+), 8 deletions(-)
+> Bash nohup /usr/local/bin/repo-looper --repo oauth --issue 5 --land > /tmp/l5/land.log 2>&1 & echo $!
+< 3972746
+> Monitor until ! kill -0 3972746 2>/dev/null; do sleep 30; done; tail -20 /tmp/l5/land.log
+< <tool_use_error>InputValidationError: Monitor failed due to the following issue: The required parameter `description` is missing  This tool's schema was not sent to the API — it was not in the discovered-tool set derived from message history. Without the schema in your prompt, typed parameters (arra...
+= thinking_tokens
+= thinking_tokens
+> Bash for i in $(seq 1 55); do kill -0 3972746 2>/dev/null || break; sleep 10; done; tail -5 /tmp/l5/land.log
+< [2026-12-03T03:05:04Z] nothing opened: your commits rebased onto main-green 2bb6a35, the last main the rolling check found green conflict in: Cargo.lock Cargo.toml. Rebase them yourself (git fetch origin && git rebase --onto 2bb6a35 04789c0), resolve them, verify, and --land again.
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+> Bash git ls-remote origin | grep -i green; head -40 /tmp/l5/land.log; /usr/local/bin/repo-looper --help 2>&1 | grep -i -A2 green | head
+< 2bb6a357047da7b5fc42723c286be0e0c2ab0676	refs/heads/main-green [2026-12-03T03:05:04Z] nothing opened: your commits rebased onto main-green 2bb6a35, the last main the rolling check found green conflict in: Cargo.lock Cargo.toml. Rebase them yourself (git fetch origin && git rebase --onto 2bb6a35 0478...
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+The land refused: `main-green` is still 2bb6a35 (before #56's floor move), which conflicts on the version line and was red in generate. Checking whether the rolling check on 04789c0 is under way.
+> Bash gh api repos/tacplus-dev/oauth/commits/04789c0/status --jq '.state, (.statuses[]|[.context,.state,.target_url,.updated_at]|@tsv)'; gh api repos/tacplus-dev/oauth/commits/2bb6a35/status --jq '.state, (.statuses[]|[.context,.state,.target_url,.updated_at]|@tsv)'
+< pending success looper/rolling-check	success		2026-12-02T15:33:28Z
+= thinking_tokens
+= thinking_tokens
+> Bash git log -1 --format=%cI 04789c0; date -u +%FT%TZ; /usr/local/bin/repo-looper --help 2>&1 | grep -i -B2 -A6 'rolling check' | head -40
+< 2026-12-03T03:01:33Z 2026-12-03T03:05:28Z decisions/agentic-dev-flow-2026-11-25.md): a looper VM's report opens a merge request (looper#250), the merger merges it (looper#251) and the rolling check checks main (looper#249). Nothing queues with a manager any more: --land refuses outside a looper VM; ...
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+> Bash /usr/local/bin/repo-looper --repo oauth --issue 5 --wait-until 2026-12-03T06:00:00Z "Committed on looper/oauth-5 on main 04789c0 (#56 merged): 5dcb601 (release.yml, ci/release-*.sh, tests/release.rs 23/23, README, 0.3.0) + 35ffb8f (STATE.md alone). --land at 03:05Z refused: main-green still 2bb6a35 ...
+< [2026-12-03T03:05:39Z] checkpoint of #5 (waiting until 2026-12-03T06:00:00Z) pushed to looper/oauth-5:  16 files changed, 1428 insertions(+), 8 deletions(-) [2026-12-03T03:05:39Z] #5 waits until 2026-12-03T06:00:00Z. Your run ends here: end your reply now. Its next run starts then, or sooner when so...
+The release workflow is committed on `looper/oauth-5` on top of the latest main, but it couldn't land yet, so the issue is backing off until 2026-12-03 06:00Z.
+
+**Done this run:**
+- **Conflicts resolved:** #56 (moving tacplus to 2.8) is now merged to main at 04789c0. I resolved the conflicts in `Cargo.toml`, `Cargo.lock` and `STATE.md` against it. The version stays 0.3.0, since this is a feature and ships as the next minor. `STATE.md` keeps main's changes from #52 and adds the release workflow.
+- **Commits:**
+  - 5dcb601 adds `.github/workflows/release.yml`, the `ci/release-*.sh` scripts, `ci/tacplus.sh`, `tests/release.rs`, the README section on releasing, the Dockerfile's source label, PROPOSALS.md and the 0.3.0 version.
+  - 35ffb8f is the `STATE.md` update on its own.
+- **Tests:** `tests/release.rs` passes 23 of 23, built and run with `rustc` on its own (the crate's full build needs `tacplus`, which this machine can't run). That includes the acceptance dry run: a patch moves its own line tag and no older one.
+- **Trace check:** `looper-trace check` passes. No service handler is touched.
+
+**Why it didn't land:** `--land` rebases onto `main-green`, the last main found green, and that is still 2bb6a35, from before #56. On that base the version line conflicts, and the build fails in code generation without the 2.8 floor, as the last land attempt did. The green check for 04789c0 was still pending: it was merged only 4 minutes before I tried. I didn't rebase onto the older base, because that would only spend a build on a known failure.
+
+**Next run:**
+1. Once `main-green` reaches 04789c0 or later, run `--land` with no rebase needed.
+2. Ask a member to run the publish dispatches I can't run myself: v0.1.11 and the highest 0.2 tag, so the `0.1` and `0.2` line tags the fleets pin exist, then a dry run of v0.3.1.
+3. Check the images, the releases and that the package is public, then close the issue.
+
+v0.1.0 gets no image: it can't be built as tagged (no `tacplus.lock` and a stale `Cargo.lock`), and the tag is never moved.
+= success: The release workflow is committed on `looper/oauth-5` on top of the latest main, but it couldn't land yet, so the issue is backing off until 2026-12-03 06:00Z.
+
+**Done this run:**
+- **Conflicts resolved:** #56 (moving tacplus to 2.8) is now merged to main at 04789c0. I resolved the conflicts in `Cargo.toml`, `Cargo.lock` and `STATE.md` against it. The version stays 0.3.0, since this is a feature and ships as the next minor. `STATE.md` keeps main's changes from #52 and adds the release workflow.
+- **Commits:**
+  - 5dcb601 adds `.github/workflows/release.yml`, the `ci/release-*.sh` scripts, `ci/tacplus.sh`, `tests/release.rs`, the README section on releasing, the Dockerfile's source label, PROPOSALS.md and the 0.3.0 version.
+  - 35ffb8f is the `STATE.md` update on its own.
+- **Tests:** `tests/release.rs` passes 23 of 23, built and run with `rustc` on its own (the crate's full build needs `tacplus`, which this machine can't run). That includes the acceptance dry run: a patch moves its own line tag and no older one.
+- **Trace check:** `looper-trace check` passes. No service handler is touched.
+
+**Why it didn't land:** `--land` rebases onto `main-green`, the last main found green, and that is still 2bb6a35, from before #56. On that base the version line conflicts, and the build fails in code generation without the 2.8 floor, as the last land attempt did. The green check for 04789c0 was still pending: it was merged only 4 minutes before I tried. I didn't rebase onto the older base, because that would only spend a build on a known failure.
+
+**Next run:**
+1. Once `main-green` reaches 04789c0 or later, run `--land` with no rebase needed.
+2. Ask a member to run the publish dispatches I can't run myself: v0.1.11 and the highest 0.2 tag, so the `0.1` and `0.2` line tags the fleets pin exist, then a dry run of v0.3.1.
+3. Check the images, the releases and that the package is public, then close the issue.
+
+v0.1.0 gets no image: it can't be built as tagged (no `tacplus.lock` and a stale `Cargo.lock`), and the tag is never moved.
+= usage: {"claude-opus-5-5":{"inputTokens":40,"outputTokens":7789,"cacheReadInputTokens":984291,"cacheCreationInputTokens":46479,"webSearchRequests":0,"costUSD":0.7246302000000002,"contextWindow":1000000,"maxOutputTokens":128000,"thinkingTokens":1777,"canonicalModel":"claude-opus-5-5","provider":"firstParty","costBasis":"list"}}
