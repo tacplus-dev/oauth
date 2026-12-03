@@ -15,7 +15,7 @@ the looper then marks it `promoted` or `declined` here with the date.
   the looper may not change ROADMAP.md (its push is refused), so an agent changes it at Jody's request. Proposed:
   "Released v0.1.x (source tags); tacplus floor 2.6, pinned 2.6.1 in tacplus.lock." 2026-12-01 (#39): the floor
   is now 2.7, pinned to 2.7.2; the line should read "Released v0.2.x (source tags); tacplus floor 2.7, pinned
-  2.7.2 in tacplus.lock."
+  2.7.2 in tacplus.lock." 2026-12-02 (#52): the floor is 2.8, pinned to 2.8.0.
 - **ROADMAP.md "Later" line: #5's blockers** (2026-11-13, #25): "Release: tag from v0.1.0 and publish the image
   (#5; blocked on tacplus-dev/looper#12)" names a blocker closed 2026-10-29; #5 now waits on
   tacplus-dev/looper#115 and tacplus-dev/looper#112 (its `Blocked-by:` lines). #25 fixes the same line in
@@ -101,7 +101,13 @@ the looper then marks it `promoted` or `declined` here with the date.
   2.8: `tacplus.yaml` to "2.8", `tacplus pin` to its newest patch, Cargo.lock relocked from a build. Left to the
   nightly scan's finding of its own, so #39's 2.7 move ships as asked. 2026-12-02: v2.7.3 is released too, but
   no `build:2.7.3` image is tagged yet (`build:2.7` moved to a new digest without it), so the pin stays 2.7.2 until
-  the nightly relock finds its image.
+  the nightly relock finds its image. 2026-12-02 (#52): done, the floor is 2.8, pinned to 2.8.0.
+- **Secrets from the pod env: drop the fallback** (2026-12-02, #52): since tacplus 2.8 a service reads its
+  `Secrets` from `SECRETS_PATH` (`/etc/tacplus/secrets.yaml`, tacplus#262). oauth reads that file when it exists,
+  and otherwise still `PROTO_SERVICES_OAUTH_SECRETS_APPLE_SIGNIN_KEY_P8` from the pod env, because the operator
+  renders only the env var today (`serviceSpec.SecretEnvVars`; tacplus-dev/operator#17 drops it "until the services
+  read SECRETS_PATH"). Once the operator mounts the oauth Secret at `SECRETS_PATH` in every deployment,
+  `load_secrets`' env fallback (src/auth.rs) goes, and the pod env carries no secret.
 - **dependencies.yaml: drop the pins nothing generated references** (2026-12-01, #39): since 2.7, the Rust
   inventory's `chrono`, `prost-wkt-types` and `serde_yaml` pins are unused (tacplus USER.md, "Moving a Rust
   service to 2.7"; serde-saphyr replaced serde_yaml, tacplus#320). They stay out of the generated workspace, so

@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::path::Path;
 use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -7,16 +8,17 @@ use tracing::{error, info, warn};
 
 use oauth_model::s2sm::internal::grpc::servers::services::oauth::auth::AuthHandler;
 use oauth_model::s2sm::ServiceManager;
+use oauth_model::types::sys::grpcconfig::SECRETS_PATH;
 use oauth_model::types::sys::token::JwtPayloadType;
 use oauth_model::types::sys::tokenrequest::tokenrequest::{
     AuthBrokerKind, MintExternalServiceTokenRequest, MintUserTokenRequest, TokenMintResponse,
 };
-use oauth_model::types::services::oauth::helpers::secrets_from_env_var;
+use oauth_model::types::services::oauth::helpers::{secrets_from_env_var, secrets_from_file};
 use oauth_model::types::services::oauth::oauth::{
     AuthorizeRequest, AuthorizeResponse, CallbackRequest, CallbackResponse,
     ClassifySignInEmailRequest, ClassifySignInEmailResponse, Config,
     FormPostCallbackRequest, FormPostCallbackResponse, ListProvidersResponse, LogoutRequest,
-    LogoutResponse, ProviderConfig, ProviderInfo,
+    LogoutResponse, ProviderConfig, ProviderInfo, Secrets,
 };
 use oauth_model::types::services::kernel::kernel::{
     CliTokenBrokerRequest, cli_token_broker_request, CliTokenBrokerCompleteNonce, TenantConfigEntry,
@@ -193,7 +195,7 @@ impl Flow {
             return Ok(());
         };
         let slices = self.tenant_slices.lock().unwrap().clone();
-        let state = auth_state(&cfg, &slices).await?;
+        let state = auth_state(&cfg, &slices, Path::new(SECRETS_PATH)).await?;
         *self.fleet_config.lock().unwrap() = Some(cfg);
         match &state {
             None => info!("OAuth2/OIDC disabled in config"),
@@ -269,15 +271,29 @@ impl AuthImpl {
 async fn auth_state(
     cfg: &Config,
     slices: &[TenantSlice],
+    secrets_path: &Path,
 ) -> Result<Option<AuthState>, Box<dyn std::error::Error>> {
     if !cfg.enable {
         return Ok(None);
     }
 
-    // Secret inputs come from the pod env (operator SecretEnvVars), never
-    // from Config, which every config-holder in the fleet can read.
-    let secrets = secrets_from_env_var(&std::env::vars().collect());
+    // Secret inputs come from the operator's secrets, never from Config,
+    // which every config-holder in the fleet can read.
+    let secrets = load_secrets(secrets_path, &std::env::vars().collect())?;
     Ok(Some(flow_state(cfg, slices, &secrets.apple_signin_key_p8).await?))
+}
+
+/// The operator's secrets: the platform's secrets file (`SECRETS_PATH`, the
+/// uni-config's delivery since tacplus 2.8) when it exists. Without it, the pod
+/// env the operator renders until it mounts the file (serviceSpec.SecretEnvVars,
+/// tacplus-dev/operator#17), so a deployment's secrets keep loading while it
+/// moves. A file that is there but cannot be read or parsed is an error.
+fn load_secrets(path: &Path, env: &HashMap<String, String>) -> Result<Secrets, String> {
+    match std::fs::metadata(path) {
+        Ok(_) => secrets_from_file(path),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(secrets_from_env_var(env)),
+        Err(e) => Err(format!("reading {}: {e}", path.display())),
+    }
 }
 
 /// The flow state for an enabled config, over the effective provider list.
@@ -2984,11 +3000,83 @@ mod apple_signin_tests {
     /// so a running instance that had sign-in on drops it on the next delivery.
     #[tokio::test]
     async fn enable_off_drops_the_flow_state() {
+        let no_file = secrets_dir("enable-off").join("secrets.yaml");
         let mut cfg = config(vec![plain_provider()]);
-        assert!(auth_state(&cfg, &[]).await.unwrap().is_some());
+        assert!(auth_state(&cfg, &[], &no_file).await.unwrap().is_some());
 
         cfg.enable = false;
-        assert!(auth_state(&cfg, &[]).await.unwrap().is_none());
+        assert!(auth_state(&cfg, &[], &no_file).await.unwrap().is_none());
+    }
+
+    /// A directory of the test's own for a secrets file.
+    fn secrets_dir(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("oauth-secrets-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// A secrets file holding `p8` as apple_signin_key_p8, as the uni-config
+    /// renders it: YAML at SECRETS_PATH.
+    fn write_secrets_file(dir: &Path, p8: &str) -> std::path::PathBuf {
+        let path = dir.join("secrets.yaml");
+        let block: String = p8.lines().map(|l| format!("  {l}\n")).collect();
+        std::fs::write(&path, format!("apple_signin_key_p8: |\n{block}")).unwrap();
+        path
+    }
+
+    fn p8_env(p8: &str) -> HashMap<String, String> {
+        HashMap::from([("PROTO_SERVICES_OAUTH_SECRETS_APPLE_SIGNIN_KEY_P8".to_string(), p8.to_string())])
+    }
+
+    /// tacplus 2.8's chassis delivers a service's Secrets as a file: the .p8
+    /// is read from it at startup and the Apple provider it completes is
+    /// offered.
+    #[tokio::test]
+    async fn the_p8_loads_from_the_secrets_file_at_startup() {
+        let dir = secrets_dir("startup");
+        let path = write_secrets_file(&dir, test_p8_pem());
+
+        let secrets = load_secrets(&path, &HashMap::new()).expect("read the secrets file");
+        assert_eq!(secrets.apple_signin_key_p8.trim_end(), test_p8_pem().trim_end());
+
+        let cfg = config(vec![apple_provider("https://appleid.apple.com")]);
+        let state = auth_state(&cfg, &[], &path).await.unwrap().expect("enabled");
+        let offered: Vec<i32> = provider_infos(&state.config.providers).iter().map(|p| p.provider_index).collect();
+        assert_eq!(offered, [0], "the .p8 from the file completes the Apple provider");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The file is the deployment's secrets wherever it exists, the pod env
+    /// ignored.
+    #[test]
+    fn the_secrets_file_wins_over_the_pod_env() {
+        let dir = secrets_dir("wins");
+        let path = write_secrets_file(&dir, "from-the-file");
+        let secrets = load_secrets(&path, &p8_env("from-the-env")).unwrap();
+        assert_eq!(secrets.apple_signin_key_p8.trim_end(), "from-the-file");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Until the operator mounts the file, the env it renders is read.
+    #[test]
+    fn without_the_secrets_file_the_pod_env_is_read() {
+        let missing = secrets_dir("env").join("secrets.yaml");
+        let secrets = load_secrets(&missing, &p8_env("from-the-env")).unwrap();
+        assert_eq!(secrets.apple_signin_key_p8, "from-the-env");
+        assert_eq!(load_secrets(&missing, &HashMap::new()).unwrap(), Secrets::default());
+    }
+
+    /// A secrets file that is there but cannot be read refuses the config,
+    /// naming the path, rather than starting without the operator's secrets.
+    #[tokio::test]
+    async fn an_unreadable_secrets_file_is_an_error_naming_it() {
+        let dir = secrets_dir("unreadable");
+        let path = dir.join("secrets.yaml");
+        std::fs::create_dir_all(&path).unwrap();
+        let err = auth_state(&config(vec![plain_provider()]), &[], &path).await.err().expect("refused");
+        assert!(err.to_string().contains(&*path.to_string_lossy()), "got {err}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A provider that could never authenticate to its token endpoint is named
@@ -2998,7 +3086,7 @@ mod apple_signin_tests {
     async fn providers_missing_their_credential_are_disabled_alone() {
         let apple = apple_provider("https://appleid.apple.com");
         let err = crate::providers::credential_error(&apple, "").unwrap();
-        assert!(err.contains("PROTO_SERVICES_OAUTH_SECRETS_APPLE_SIGNIN_KEY_P8"), "got {err}");
+        assert!(err.contains("apple_signin_key_p8"), "got {err}");
 
         let mut no_secret = plain_provider();
         no_secret.client_secret.clear();
