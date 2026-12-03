@@ -380,6 +380,11 @@ impl OidcClient {
     /// (Keycloak's username/password form fills its username field from it).
     /// It is a hint only: who signs in is decided by the id_token, never by
     /// this. An empty `login_hint` sends no `login_hint` param at all.
+    ///
+    /// `fresh` asks the IDP for a fresh sign-in (`prompt=login`, `max_age=0`):
+    /// the personal leg of the binding step and of linking, which must never
+    /// ride on a session the browser already holds at the IDP.
+    #[allow(clippy::too_many_arguments)]
     pub async fn build_authorize_url(
         &self,
         provider_index: i32,
@@ -388,6 +393,7 @@ impl OidcClient {
         redirect_uri: &str,
         nonce: &str,
         login_hint: &str,
+        fresh: bool,
     ) -> Result<String, String> {
         let prov = self
             .providers
@@ -425,6 +431,10 @@ impl OidcClient {
         }
         if !login_hint.is_empty() {
             params.push(("login_hint", login_hint));
+        }
+        if fresh {
+            params.push(("prompt", "login"));
+            params.push(("max_age", "0"));
         }
         // Apple requires form_post whenever name or email is requested, and
         // answers it at the server-side callback named by redirect_uri.
@@ -842,7 +852,7 @@ mod tests {
     /// real result.
     async fn discover_via_client(p: ProviderConfig) -> Result<String, String> {
         let oc = OidcClient::new(&[p], &[], 3600, "").await?;
-        oc.build_authorize_url(0, "state", "verifier", "https://rp.test/cb", "", "")
+        oc.build_authorize_url(0, "state", "verifier", "https://rp.test/cb", "", "", false)
             .await
     }
 
@@ -868,7 +878,7 @@ mod tests {
             .await
             .expect("client");
         let url = oc
-            .build_authorize_url(0, "state", "verifier", "https://rp.test/cb", "device-key-thumbprint", "")
+            .build_authorize_url(0, "state", "verifier", "https://rp.test/cb", "device-key-thumbprint", "", false)
             .await
             .expect("authorize URL");
         assert!(
@@ -886,10 +896,36 @@ mod tests {
             .await
             .expect("client");
         let url = oc
-            .build_authorize_url(0, "state", "verifier", "https://rp.test/cb", "", "")
+            .build_authorize_url(0, "state", "verifier", "https://rp.test/cb", "", "", false)
             .await
             .expect("authorize URL");
         assert!(!url.contains("nonce="), "no nonce param may appear: {url}");
+    }
+
+    /// A fresh leg asks the IDP to authenticate the person again: prompt=login
+    /// and max_age=0. Any other sign-in sends neither.
+    #[tokio::test]
+    async fn a_fresh_leg_sends_prompt_login_and_max_age_zero() {
+        let port = spawn_idp(ED25519_LEAF_CRT, ED25519_LEAF_KEY).await;
+        let oc = OidcClient::new(&[provider(port, ED25519_CA)], &[], 3600, "")
+            .await
+            .expect("client");
+        let fresh = oc
+            .build_authorize_url(0, "state", "verifier", "https://rp.test/cb", "leg-nonce", "", true)
+            .await
+            .expect("authorize URL");
+        let query: std::collections::HashMap<String, String> =
+            serde_urlencoded::from_str(fresh.split_once('?').unwrap().1).unwrap();
+        assert_eq!(query.get("prompt").map(String::as_str), Some("login"), "{fresh}");
+        assert_eq!(query.get("max_age").map(String::as_str), Some("0"), "{fresh}");
+        assert_eq!(query.get("nonce").map(String::as_str), Some("leg-nonce"), "{fresh}");
+        assert_eq!(query.get("code_challenge_method").map(String::as_str), Some("S256"), "{fresh}");
+
+        let plain = oc
+            .build_authorize_url(0, "state", "verifier", "https://rp.test/cb", "", "", false)
+            .await
+            .expect("authorize URL");
+        assert!(!plain.contains("prompt=") && !plain.contains("max_age="), "{plain}");
     }
 
     /// The email the person already typed in our app reaches the IDP as
@@ -901,7 +937,7 @@ mod tests {
             .await
             .expect("client");
         let url = oc
-            .build_authorize_url(0, "state", "verifier", "https://rp.test/cb", "", "ada@example.com")
+            .build_authorize_url(0, "state", "verifier", "https://rp.test/cb", "", "ada@example.com", false)
             .await
             .expect("authorize URL");
         assert!(
@@ -918,7 +954,7 @@ mod tests {
             .await
             .expect("client");
         let url = oc
-            .build_authorize_url(0, "state", "verifier", "https://rp.test/cb", "", "")
+            .build_authorize_url(0, "state", "verifier", "https://rp.test/cb", "", "", false)
             .await
             .expect("authorize URL");
         assert!(!url.contains("login_hint="), "no login_hint param may appear: {url}");
@@ -933,7 +969,7 @@ mod tests {
             .await
             .expect("client");
         let url = oc
-            .build_authorize_url(0, "state", "verifier", "https://rp.test/cb", "", "a+b@example.com")
+            .build_authorize_url(0, "state", "verifier", "https://rp.test/cb", "", "a+b@example.com", false)
             .await
             .expect("authorize URL");
         assert!(
