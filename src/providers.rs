@@ -84,7 +84,7 @@ fn tenant_label(tenant: &str) -> &str {
 }
 
 /// Why `p` cannot authenticate to its token endpoint, if it cannot: a Sign in
-/// with Apple provider needs the .p8 key from the pod env, a federated one
+/// with Apple provider needs the .p8 key from the operator's secrets, a federated one
 /// nothing here (kernel mints its client assertion per exchange), any other a
 /// static `client_secret`. `client_secret` is not schema-required (an Apple or
 /// federated provider has none), so this is what keeps a provider missing its
@@ -95,7 +95,7 @@ pub fn credential_error(p: &ProviderConfig, apple_key_p8: &str) -> Option<String
     }
     match &p.apple {
         Some(_) if apple_key_p8.is_empty() => Some(
-            "it sets apple, but PROTO_SERVICES_OAUTH_SECRETS_APPLE_SIGNIN_KEY_P8 is empty".to_string(),
+            "it sets apple, but the operator's secrets have no apple_signin_key_p8".to_string(),
         ),
         None if p.client_secret.is_empty() => Some("it has no client_secret".to_string()),
         _ => None,
