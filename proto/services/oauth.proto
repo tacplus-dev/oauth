@@ -48,6 +48,7 @@ syntax = "proto3";
 package oauth;
 
 import "sys/spec.proto";
+import "sys/signin.proto";
 import "google/protobuf/empty.proto";
 
 option (spec.service) = {};
@@ -345,6 +346,20 @@ service Auth {
     option (spec.rpc) = {principal: RPC_PRINCIPAL_USER, exposure: RPC_EXPOSURE_EXTERNAL, flags: [RPC_FLAG_PUBLIC_NO_AUTH]};
   }
 
+  // AuthorizeSignInDomain is the sign-in page's Custom choice: the person types
+  // their company's domain, and it is looked up in our records only (no
+  // discovery, no ad-hoc sign-in): a tenant that has verified the domain (or
+  // a parent of it registered with include_subdomains) and the OIDC IdP that
+  // tenant authorized (OAuthTenantConfig.signin). The answer is
+  // SIGN_IN_DOMAIN_RESULT_CONTINUE with the redirect to that IdP, which starts the
+  // sign-in exactly as Authorize does, or SIGN_IN_DOMAIN_RESULT_NOT_REGISTERED; it
+  // never names the tenant, and a tenant IdP is reachable this way only, never
+  // through ListProviders or Authorize. Rate-limited per domain and in total;
+  // over a limit is RESOURCE_EXHAUSTED.
+  rpc AuthorizeSignInDomain(AuthorizeSignInDomainRequest) returns (AuthorizeSignInDomainResponse) {
+    option (spec.rpc) = {principal: RPC_PRINCIPAL_USER, exposure: RPC_EXPOSURE_EXTERNAL, flags: [RPC_FLAG_PUBLIC_NO_AUTH]};
+  }
+
   // MintCallbackTokens handles the OAuth2 authorization code callback from the IDP.
   // Exchanges the authorization code for an IDP ID token, validates it
   // against the IDP's JWKS, then delegates to kernel's MintUserToken.
@@ -466,6 +481,35 @@ message AuthorizeRequest {
   // only: the signed-in identity always comes from the IDP's id_token, never
   // from this. Empty means no `login_hint` param is sent at all.
   string login_hint = 5 [(spec.assert_email) = true, (spec.assert_max_size) = 254];
+
+  // leg is what this sign-in proves. Unspecified is an ordinary sign-in. The
+  // personal leg of the binding step and of linking (SIGN_IN_LEG_BINDING,
+  // SIGN_IN_LEG_LINK) is a fresh sign-in at a fleet-wide provider: the IdP is
+  // sent prompt=login and max_age=0, oauth draws the leg's nonce itself (so
+  // `nonce` must be empty) and checks it and the id_token's auth_time on the
+  // callback, and a proof made earlier is never reused. Such a leg needs a
+  // transaction_id and takes no session_id.
+  SignInLeg leg = 6;
+
+  // transaction_id is the sign-in transaction this leg belongs to: one id the
+  // webapp binds to the browser (its cookie) and shares across the legs of the
+  // binding step. It is sealed into the state and handed to kernel with the
+  // proof (the `signin_transaction_id` claim), and CallbackResponse echoes it
+  // for the webapp to compare with its cookie. Required for a personal leg;
+  // optional otherwise.
+  string transaction_id = 7 [(spec.assert_max_size) = 128];
+}
+
+// SignInLeg is what a sign-in proves (the binding step and linking of the
+// accepted sign-in design, tacplus-dev/roadmap
+// items/login-flow-design-2026-10-29.md and its panel's SYNTHESIS.md).
+enum SignInLeg {
+  // An ordinary sign-in.
+  SIGN_IN_LEG_UNSPECIFIED = 0;
+  // BINDING: the personal leg of a first company sign-in's binding step.
+  SIGN_IN_LEG_BINDING = 1;
+  // LINK: a fresh sign-in at the personal account to link.
+  SIGN_IN_LEG_LINK = 2;
 }
 
 // AuthorizeResponse contains the IDP redirect URL.
@@ -478,6 +522,39 @@ message AuthorizeResponse {
 message ClassifySignInEmailRequest {
   // email is the person's work address; only its domain is looked up.
   string email = 1 [(spec.assert_required) = true, (spec.assert_email) = true, (spec.assert_max_size) = 254];
+}
+
+// AuthorizeSignInDomainRequest names the company domain a person typed.
+message AuthorizeSignInDomainRequest {
+  // domain is the company domain, matched case-insensitively.
+  string domain = 1 [(spec.assert_required) = true, (spec.assert_registrable_domain) = true, (spec.assert_max_size) = 253];
+
+  // callback_url is where the person is sent after signing in, allowlisted
+  // as a tenant provider's is (Config.tenant_redirect_uri_prefixes).
+  string callback_url = 2 [(spec.assert_url) = URL_SCHEME_HTTPS, (spec.assert_required) = true];
+
+  // transaction_id is the sign-in transaction this company leg belongs to,
+  // as AuthorizeRequest.transaction_id. Optional.
+  string transaction_id = 3 [(spec.assert_max_size) = 128];
+}
+
+// SignInDomainResult is all a domain lookup says.
+enum SignInDomainResult {
+  SIGN_IN_DOMAIN_RESULT_UNSPECIFIED = 0;
+  // CONTINUE: the domain is registered; follow redirect_url to its IdP.
+  SIGN_IN_DOMAIN_RESULT_CONTINUE = 1;
+  // NOT_REGISTERED: "your company isn't registered".
+  SIGN_IN_DOMAIN_RESULT_NOT_REGISTERED = 2;
+}
+
+// AuthorizeSignInDomainResponse is "continue" or "not registered", nothing more.
+message AuthorizeSignInDomainResponse {
+  SignInDomainResult result = 1 [(spec.assert_required) = true];
+
+  // redirect_url is the authorization URL of the domain's IdP when result is
+  // SIGN_IN_DOMAIN_RESULT_CONTINUE (the page shows its host before redirecting);
+  // empty otherwise.
+  string redirect_url = 2 [(spec.assert_url) = URL_SCHEME_HTTPS];
 }
 
 // SignInMethod is how a person with a given email domain signs in.
@@ -557,6 +634,10 @@ message CallbackResponse {
 
   // refresh_token_expires_in is the refresh token lifetime in seconds.
   int64 refresh_token_expires_in = 5 [(spec.assert_gt) = 0];
+
+  // transaction_id is the sign-in transaction the state carried
+  // (AuthorizeRequest.transaction_id); empty when it carried none.
+  string transaction_id = 6 [(spec.assert_max_size) = 128];
 }
 
 // FormPostCallbackRequest is the form an IDP POSTs with response_mode=form_post.
@@ -701,4 +782,17 @@ message OAuthTenantConfig {
 
   // claim_matchers route users from cluster-level shared IDPs to this tenant.
   repeated ClaimMatcher claim_matchers = 2 [(spec.assert_max_size) = 32];
+
+  // signin is the tenant's sign-in configuration (tacplus#224): its
+  // authorized OIDC IdP and its registered domains. A person reaches that IdP
+  // only through Auth.AuthorizeSignInDomain, with one of the tenant's VERIFIED
+  // domains (or a LAPSED one within dns_lapse_grace_seconds). oauth offers it
+  // only when it is OIDC with subject_non_reassignable set, has
+  // signin_idp_client_secret, and no fleet-wide provider or other tenant holds
+  // its (issuer, client_id) or its (issuer, idp_tenant).
+  signin.Tenant signin = 3;
+
+  // signin_idp_client_secret is the client secret of signin.idp's client at
+  // its IdP; comes from the secrets overlay layer, as OAuthProvider's.
+  string signin_idp_client_secret = 4 [(spec.assert_max_size) = 1024];
 }
