@@ -1,0 +1,37 @@
+= init
+> Bash git diff && git log --oneline -3 origin/main && /usr/local/bin/repo-looper --repo oauth --issue-text 6 | tail -20
+< diff --git a/PROVENANCE.md b/PROVENANCE.md index ecd7a74..b8edbf8 100644 --- a/PROVENANCE.md +++ b/PROVENANCE.md @@ -20,3 +20,10 @@ and its dependencies (kernel, chassis) come from their tacplus-dev homes through  GitLab pipeline and registry; release CI is #5) and the GitLab package `registry:` blo...
+= thinking_tokens
+= thinking_tokens
+> Bash grep -n -i "ported through\|mark" PROVENANCE.md; head -5 /builds/tacplus-dev/looper/looper-runs/20261206T043811Z-issue-6/security/summary.md
+< 24:The port scan (tacplus-dev/looper#2) carries later SeaBeam commits in through port issues; this mark moves 29:Ported through `0c3c34b37b12e1c982d78d396224541efcbc94e0`. ## Security checks: oauth efdede976aca1a486f5142e478a5f92cde3d7bed (build)  Pipeline https://gitlab.com/tacplus-dev/build/-/pipe...
+= thinking_tokens
+= thinking_tokens
+> Bash git add PROVENANCE.md && git commit -q -m "PROVENANCE.md: mark through 0c3c34b3, not applicable here (#6)  SeaBeam's 0c3c34b3 binds a link-mode login to the signed-in person through kernel Mint.CreateAccountLogin. tacplus kernel has no such RPC (kernel#9): adding a sign-in is the console giving both...
+< Exit code 1 d9a0437 PROVENANCE.md: mark through 0c3c34b3, not applicable here (#6) 04789c0 Merge pull request #56 from tacplus-dev/looper/mr-oauth-52 [2026-12-06T04:38:33Z] nothing queued: the managers are retired (looper#273), and a land is a merge request a looper VM's report opens (looper#250): t...
+> Bash /usr/local/bin/repo-looper --repo oauth --issue 6 --checkpoint "Done: d9a0437 (PROVENANCE.md mark through 0c3c34b3, not applicable: no Mint.CreateAccountLogin in tacplus kernel, kernel#9; linking is UserMint.MergePeople) committed on looper/oauth-6, on main 04789c0 (#52's floor 2.8 merged). Per-comm...
+< [2026-12-06T04:38:38Z] checkpoint of #6 (a step) pushed to looper/oauth-6:  3 files changed, 288 insertions(+)
+= thinking_tokens
+= thinking_tokens
+> Bash git status --short && git log --oneline -3 origin/looper/oauth-6 && git diff --stat origin/main origin/looper/oauth-6
+< 83bd646 looper: work in progress on #6 (a step) d9a0437 PROVENANCE.md: mark through 0c3c34b3, not applicable here (#6) 04789c0 Merge pull request #56 from tacplus-dev/looper/mr-oauth-52  .looper/claude.log |  12 +++  .looper/prompt.md  | 269 +++++++++++++++++++++++++++++++++++++++++++++++++++++  PRO...
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+The PROVENANCE.md mark for #6 is committed on `looper/oauth-6` as `d9a0437`, but it is not landed: `--land` queued nothing.
+
+- **The commit:** `d9a0437` sets the mark to `Ported through 0c3c34b37b12e1c982d78d396224541efcbc94e0.` It is on current main `04789c0`, which now includes #52's move of the tacplus floor to 2.8. That missing floor is what failed the earlier lands at `generate`. I ran no build on it.
+- **SeaBeam's `0c3c34b3`:** not applicable, as the earlier comment on the issue already says. tacplus kernel has no `Mint.CreateAccountLogin` (kernel#9). Adding a sign-in is done through kernel's `UserMint.MergePeople`, and oauth has no link mode to extend. No code or request handler changed.
+- **Why it didn't land:** `--land` replied that the managers are retired (looper#273) and that a land is now a merge request opened from a looper VM (looper#250). This run is not on one. The checkpoint says the next run of #6 on a looper VM lands the commit.
+- **Release:** none. This issue is a feature and nothing shipped changes, so the mark goes out with the next minor release.
+
+The checkpoint tool's own commit, `83bd646`, also pushed `.looper/prompt.md` and `.looper/claude.log` to the branch. `prompt.md` is this run's prompt, so it contains the run's nonce, which rule 12 says must never be written to a file or commit. Those files should stay out of whatever lands on main.
+= success: The PROVENANCE.md mark for #6 is committed on `looper/oauth-6` as `d9a0437`, but it is not landed: `--land` queued nothing.
+
+- **The commit:** `d9a0437` sets the mark to `Ported through 0c3c34b37b12e1c982d78d396224541efcbc94e0.` It is on current main `04789c0`, which now includes #52's move of the tacplus floor to 2.8. That missing floor is what failed the earlier lands at `generate`. I ran no build on it.
+- **SeaBeam's `0c3c34b3`:** not applicable, as the earlier comment on the issue already says. tacplus kernel has no `Mint.CreateAccountLogin` (kernel#9). Adding a sign-in is done through kernel's `UserMint.MergePeople`, and oauth has no link mode to extend. No code or request handler changed.
+- **Why it didn't land:** `--land` replied that the managers are retired (looper#273) and that a land is now a merge request opened from a looper VM (looper#250). This run is not on one. The checkpoint says the next run of #6 on a looper VM lands the commit.
+- **Release:** none. This issue is a feature and nothing shipped changes, so the mark goes out with the next minor release.
+
+The checkpoint tool's own commit, `83bd646`, also pushed `.looper/prompt.md` and `.looper/claude.log` to the branch. `prompt.md` is this run's prompt, so it contains the run's nonce, which rule 12 says must never be written to a file or commit. Those files should stay out of whatever lands on main.
+= usage: {"claude-opus-5-5":{"inputTokens":12,"outputTokens":2137,"cacheReadInputTokens":173161,"cacheCreationInputTokens":21086,"webSearchRequests":0,"costUSD":0.2461082,"contextWindow":1000000,"maxOutputTokens":128000,"thinkingTokens":443,"canonicalModel":"claude-opus-5-5","provider":"firstParty","costBasis":"list"}}
