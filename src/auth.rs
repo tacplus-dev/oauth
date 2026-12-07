@@ -395,8 +395,25 @@ fn form_post_redirect(
         ("state", codec.seal(&payload).as_str()),
     ])
     .unwrap_or_default();
-    let separator = if payload.callback_url.contains('?') { '&' } else { '?' };
-    format!("{}{separator}{query}", payload.callback_url)
+    with_query(&payload.callback_url, &query)
+}
+
+/// `url` with `query` added to its query component, before any fragment
+/// (oauth#60): a callback like `https://app.example/cb#screen` gets
+/// `https://app.example/cb?code=...#screen`, not parameters inside the
+/// fragment. RFC 3986: the fragment starts at the first '#', and a query
+/// before it at the first '?'. The rest of the URL is kept byte for byte, so
+/// it stays the URL the allowlist approved.
+fn with_query(url: &str, query: &str) -> String {
+    let (base, fragment) = match url.split_once('#') {
+        Some((base, fragment)) => (base, Some(fragment)),
+        None => (url, None),
+    };
+    let separator = if base.contains('?') { '&' } else { '?' };
+    match fragment {
+        Some(fragment) => format!("{base}{separator}{query}#{fragment}"),
+        None => format!("{base}{separator}{query}"),
+    }
 }
 
 /// Add the first-authorization name a form_post IDP relayed through the state.
@@ -2951,6 +2968,28 @@ mod apple_signin_tests {
         let state = codec.encode(&keys(&cfg)[0], "https://console.example/?cli=1", "v", None);
         let redirect = form_post_redirect(&codec, &cfg, &keys(&cfg), &form(APPLE_CODE, &state, ""));
         assert!(redirect.starts_with("https://console.example/?cli=1&code="), "got {redirect}");
+    }
+
+    /// oauth#60: a callback_url with a fragment gets the handoff in its query,
+    /// before the fragment, which is kept; with or without a query already.
+    #[test]
+    fn the_handoff_goes_before_a_fragment() {
+        for (callback, prefix) in [
+            ("https://console.example/callback#screen", "https://console.example/callback?code="),
+            ("https://console.example/callback?cli=1#screen", "https://console.example/callback?cli=1&code="),
+        ] {
+            let mut cfg = config(vec![apple_provider("https://appleid.apple.com")]);
+            cfg.providers[0].allowed_redirect_uri_prefixes = vec![callback.to_string()];
+            let codec = StateCodec::new(&cfg.providers, test_p8_pem(), 300);
+            let state = codec.encode(&keys(&cfg)[0], callback, "v", None);
+            let redirect = form_post_redirect(&codec, &cfg, &keys(&cfg), &form(APPLE_CODE, &state, ""));
+            assert!(redirect.starts_with(prefix), "got {redirect}");
+            let (url, fragment) = redirect.split_once('#').expect("the fragment is kept");
+            assert_eq!(fragment, "screen", "got {redirect}");
+            let q = query_of(url);
+            assert_eq!(q["code"], APPLE_CODE, "got {redirect}");
+            assert!(codec.decode(&q["state"]).is_ok(), "got {redirect}");
+        }
     }
 
     /// The name from the state never overrides a claim the id_token carries,
