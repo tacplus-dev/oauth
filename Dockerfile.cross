@@ -38,6 +38,23 @@ LABEL org.opencontainers.image.created="${BUILD_DATE}" \
       org.opencontainers.image.title="OAuth" \
       org.opencontainers.image.description="Session management service for Schematic control plane"
 
+# The base's Debian fixes, as the release Dockerfile takes them (#61): upgraded
+# from the same dated snapshot.debian.org, failing below the same floors (but
+# openssl, which only ca-certificates brings and this image does not install).
+RUN printf 'deb [check-valid-until=no] http://snapshot.debian.org/archive/%s/20261206T000000Z/ %s main\n' \
+      debian trixie debian trixie-updates debian-security trixie-security > /tmp/snapshot.list \
+ && apt="apt-get -qq -o Dir::Etc::SourceList=/tmp/snapshot.list -o Dir::Etc::SourceParts=/nonexistent -o Acquire::Retries=3" \
+ && $apt update \
+ && DEBIAN_FRONTEND=noninteractive $apt upgrade -y --no-install-recommends \
+ && for floor in zlib1g=1:1.3.dfsg+really1.3.1-1+deb13u1 libc6=2.41-12+deb13u5 libzstd1=1.5.7+dfsg-1+deb13u1 libssl3t64=3.5.10-1~deb13u1 openssl-provider-legacy=3.5.10-1~deb13u1; do \
+      have="$(dpkg-query -W -f='${Version}' "${floor%%=*}")"; \
+      dpkg --compare-versions "$have" ge "${floor#*=}" \
+        || { echo "${floor%%=*} $have is older than ${floor#*=} (#61)" >&2; exit 1; }; \
+    done \
+ && $apt clean \
+ && rm -rf /tmp/snapshot.list /var/lib/apt/lists/* /var/cache/apt/*.bin /var/log/apt/* /var/log/dpkg.log \
+      /var/log/alternatives.log /var/cache/ldconfig/aux-cache /var/cache/debconf/*-old /var/lib/dpkg/*-old
+
 COPY --from=builder /build/target/release/oauth /usr/local/bin/oauth
 RUN chmod +x /usr/local/bin/oauth
 
