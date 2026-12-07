@@ -93,14 +93,15 @@ async fn exchange_token(sm: &ServiceManager, input_token: &str, refresh_lifetime
 /// `session_id` must not be able to displace the first one's waiting sender
 /// and receive its token. The check and the insert share one write lock: a
 /// read-then-write pair would let two concurrent claims both observe an empty
-/// slot.
+/// slot. A sender whose receiver is gone belongs to a session that has ended:
+/// nobody waits on it, so it is no claim and the id may be claimed again.
 async fn claim_pending_session(
     pending: &RwLock<HashMap<String, oneshot::Sender<String>>>,
     session_id: &str,
     reply_tx: oneshot::Sender<String>,
 ) -> Result<(), tonic::Status> {
     let mut map = pending.write().await;
-    if map.contains_key(session_id) {
+    if map.get(session_id).is_some_and(|live| !live.is_closed()) {
         warn!(session_id = %session_id, "session_id already claimed by a live CLI session, refusing");
         return Err(tonic::Status::already_exists(
             "session_id is already claimed by a live CLI session",
@@ -108,6 +109,61 @@ async fn claim_pending_session(
     }
     map.insert(session_id.to_string(), reply_tx);
     Ok(())
+}
+
+/// Drop `session_id`'s claim once its session has ended (oauth#59).
+///
+/// A session that times out, whose client goes away, or whose RegisterNonce
+/// cannot be sent never sees a delivery or a broker error, the two paths that
+/// otherwise remove its entry; left in place it would hold the id for the life
+/// of the process. The caller drops its receiver first, so its own sender is
+/// closed: only that is removed. A sender still waiting is a later claim of the
+/// same id, after a delivery took this one, and stays.
+async fn release_pending_session(
+    pending: &RwLock<HashMap<String, oneshot::Sender<String>>>,
+    session_id: &str,
+) {
+    let mut map = pending.write().await;
+    if map.get(session_id).is_some_and(|sender| sender.is_closed()) {
+        map.remove(session_id);
+    }
+}
+
+/// Wait for the token of an unauthenticated session and hand it, or why there
+/// is none, to the CLI's stream; then release the session's claim, however the
+/// wait ended.
+async fn await_session_token(
+    pending: Arc<RwLock<HashMap<String, oneshot::Sender<String>>>>,
+    session_id: String,
+    mut reply_rx: oneshot::Receiver<String>,
+    timeout: Duration,
+    tx: mpsc::Sender<Result<SessionResponse, tonic::Status>>,
+) {
+    let outcome = tokio::select! {
+        outcome = tokio::time::timeout(timeout, &mut reply_rx) => Some(outcome),
+        _ = tx.closed() => None,
+    };
+    match outcome {
+        Some(Ok(Ok(token))) if !token.is_empty() => {
+            info!(session_id = %session_id, "token received from broker, delivering to CLI");
+            let _ = tx.send(Ok(SessionResponse { msg: Some(session_response::Msg::Token(token)), ..Default::default() })).await;
+        }
+        Some(Ok(Ok(_))) => {
+            warn!(session_id = %session_id, "broker returned empty token");
+            let _ = tx.send(Ok(SessionResponse { msg: Some(session_response::Msg::Error("authentication failed".into())), ..Default::default() })).await;
+        }
+        Some(Ok(Err(_))) => {
+            warn!(session_id = %session_id, "broker sender dropped");
+            let _ = tx.send(Ok(SessionResponse { msg: Some(session_response::Msg::Error("session expired".into())), ..Default::default() })).await;
+        }
+        Some(Err(_)) => {
+            warn!(session_id = %session_id, "session timed out waiting for authentication");
+            let _ = tx.send(Ok(SessionResponse { msg: Some(session_response::Msg::Error("session timed out waiting for token".into())), ..Default::default() })).await;
+        }
+        None => info!(session_id = %session_id, "CLI disconnected before its token arrived"),
+    }
+    drop(reply_rx);
+    release_pending_session(&pending, &session_id).await;
 }
 
 async fn recv_session_id<S>(inbound: &mut S) -> Result<(String, String, bool), tonic::Status>
@@ -197,30 +253,15 @@ impl SessionHandler for OauthImpl {
             let (reply_tx, reply_rx) = oneshot::channel();
             claim_pending_session(&self.pending, &session_id, reply_tx).await?;
 
-            self.broker.send(register_nonce_request(&session_id, &trace_id, offline_access)).await?;
+            if let Err(e) = self.broker.send(register_nonce_request(&session_id, &trace_id, offline_access)).await {
+                drop(reply_rx);
+                release_pending_session(&self.pending, &session_id).await;
+                return Err(e.into());
+            }
 
             let (tx, rx) = mpsc::channel(4);
             let timeout = Duration::from_secs(self.session_timeout());
-            tokio::spawn(async move {
-                match tokio::time::timeout(timeout, reply_rx).await {
-                    Ok(Ok(token)) if !token.is_empty() => {
-                        info!(session_id = %session_id, "token received from broker, delivering to CLI");
-                        let _ = tx.send(Ok(SessionResponse { msg: Some(session_response::Msg::Token(token)), ..Default::default() })).await;
-                    }
-                    Ok(Ok(_)) => {
-                        warn!(session_id = %session_id, "broker returned empty token");
-                        let _ = tx.send(Ok(SessionResponse { msg: Some(session_response::Msg::Error("authentication failed".into())), ..Default::default() })).await;
-                    }
-                    Ok(Err(_)) => {
-                        warn!(session_id = %session_id, "broker sender dropped");
-                        let _ = tx.send(Ok(SessionResponse { msg: Some(session_response::Msg::Error("session expired".into())), ..Default::default() })).await;
-                    }
-                    Err(_) => {
-                        warn!(session_id = %session_id, "session timed out waiting for authentication");
-                        let _ = tx.send(Ok(SessionResponse { msg: Some(session_response::Msg::Error("session timed out waiting for token".into())), ..Default::default() })).await;
-                    }
-                }
-            });
+            tokio::spawn(await_session_token(Arc::clone(&self.pending), session_id, reply_rx, timeout, tx));
             Ok(tonic::Response::new(Box::pin(ReceiverStream::new(rx))))
         }
     }
@@ -268,6 +309,126 @@ mod pending_session_tests {
         sender.send("the-token".to_string()).unwrap();
         assert_eq!(first_rx.await.unwrap(), "the-token");
         assert!(second_rx.try_recv().is_err());
+    }
+
+    fn shared_pending_map() -> Arc<RwLock<HashMap<String, oneshot::Sender<String>>>> {
+        Arc::new(pending_map())
+    }
+
+    fn message(resp: SessionResponse) -> session_response::Msg {
+        resp.msg.expect("a session response carries a message")
+    }
+
+    /// oauth#59: a session that times out gives up its claim, so the map does
+    /// not keep it and the CLI's retry with the same session_id is accepted.
+    #[tokio::test]
+    async fn a_timed_out_session_releases_its_claim() {
+        let pending = shared_pending_map();
+        let (reply_tx, reply_rx) = oneshot::channel();
+        claim_pending_session(&pending, "nonce-1", reply_tx).await.unwrap();
+
+        let (tx, mut rx) = mpsc::channel(4);
+        await_session_token(Arc::clone(&pending), "nonce-1".into(), reply_rx, Duration::from_millis(20), tx).await;
+
+        assert_eq!(
+            message(rx.recv().await.unwrap().unwrap()),
+            session_response::Msg::Error("session timed out waiting for token".into())
+        );
+        assert!(pending.read().await.is_empty(), "a timed-out session must leave no entry");
+        let (retry_tx, _retry_rx) = oneshot::channel();
+        claim_pending_session(&pending, "nonce-1", retry_tx)
+            .await
+            .expect("a retry after a timeout must be accepted");
+    }
+
+    /// A CLI that disconnects while it waits ends its session there and then:
+    /// its claim goes without waiting out the timeout.
+    #[tokio::test]
+    async fn a_disconnected_session_releases_its_claim() {
+        let pending = shared_pending_map();
+        let (reply_tx, reply_rx) = oneshot::channel();
+        claim_pending_session(&pending, "nonce-1", reply_tx).await.unwrap();
+
+        let (tx, rx) = mpsc::channel(4);
+        drop(rx);
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            await_session_token(Arc::clone(&pending), "nonce-1".into(), reply_rx, Duration::from_secs(3600), tx),
+        )
+        .await
+        .expect("a disconnected session must not wait out its timeout");
+        assert!(pending.read().await.is_empty());
+    }
+
+    /// A RegisterNonce that cannot be sent ends the session before it waits:
+    /// the handler drops its receiver and releases, and the id is free again.
+    #[tokio::test]
+    async fn a_session_whose_register_fails_releases_its_claim() {
+        let pending = pending_map();
+        let (reply_tx, reply_rx) = oneshot::channel();
+        claim_pending_session(&pending, "nonce-1", reply_tx).await.unwrap();
+
+        drop(reply_rx);
+        release_pending_session(&pending, "nonce-1").await;
+        assert!(pending.read().await.is_empty());
+    }
+
+    /// A sender nobody waits on any more is no live claim: even left in the
+    /// map, it does not refuse a retry, and the retry's sender replaces it.
+    #[tokio::test]
+    async fn an_ended_session_does_not_hold_its_session_id() {
+        let pending = pending_map();
+        let (dead_tx, dead_rx) = oneshot::channel();
+        claim_pending_session(&pending, "nonce-1", dead_tx).await.unwrap();
+        drop(dead_rx);
+
+        let (retry_tx, retry_rx) = oneshot::channel();
+        claim_pending_session(&pending, "nonce-1", retry_tx)
+            .await
+            .expect("an ended session's id must be claimable again");
+        pending.write().await.remove("nonce-1").unwrap().send("the-token".into()).unwrap();
+        assert_eq!(retry_rx.await.unwrap(), "the-token");
+    }
+
+    /// While a session waits, a second claim of its id is still refused, and
+    /// the delivery reaches the first session, which leaves no entry behind.
+    #[tokio::test]
+    async fn a_waiting_session_keeps_its_claim_until_delivery() {
+        let pending = shared_pending_map();
+        let (reply_tx, reply_rx) = oneshot::channel();
+        claim_pending_session(&pending, "nonce-1", reply_tx).await.unwrap();
+        let (tx, mut rx) = mpsc::channel(4);
+        let waiting = tokio::spawn(await_session_token(
+            Arc::clone(&pending), "nonce-1".into(), reply_rx, Duration::from_secs(3600), tx,
+        ));
+
+        let (second_tx, _second_rx) = oneshot::channel();
+        assert_eq!(
+            claim_pending_session(&pending, "nonce-1", second_tx).await.unwrap_err().code(),
+            tonic::Code::AlreadyExists
+        );
+
+        // The broker's delivery, as main.rs makes it: remove, then send.
+        pending.write().await.remove("nonce-1").unwrap().send("the-token".into()).unwrap();
+        waiting.await.unwrap();
+        assert_eq!(message(rx.recv().await.unwrap().unwrap()), session_response::Msg::Token("the-token".into()));
+        assert!(pending.read().await.is_empty());
+    }
+
+    /// Releasing removes only the session's own, ended claim: a later session
+    /// that claimed the same id after a delivery keeps its entry.
+    #[tokio::test]
+    async fn release_keeps_a_later_live_claim() {
+        let pending = pending_map();
+        let (first_tx, first_rx) = oneshot::channel();
+        claim_pending_session(&pending, "nonce-1", first_tx).await.unwrap();
+        pending.write().await.remove("nonce-1").unwrap().send("t".into()).unwrap();
+        drop(first_rx);
+
+        let (later_tx, _later_rx) = oneshot::channel();
+        claim_pending_session(&pending, "nonce-1", later_tx).await.unwrap();
+        release_pending_session(&pending, "nonce-1").await;
+        assert!(pending.read().await.contains_key("nonce-1"), "a live claim must survive another session's release");
     }
 }
 

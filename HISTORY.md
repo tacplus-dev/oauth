@@ -41,3 +41,4 @@ Append-only: add entries at the end, never edit or remove one (CI enforces it). 
 - 2026-12-02 looper release v0.2.1 (https://github.com/tacplus-dev/oauth/releases/tag/v0.2.1)
 - 2026-12-02 looper release v0.2.2 (https://github.com/tacplus-dev/oauth/releases/tag/v0.2.2)
 - 2026-12-02 looper release v0.2.3 (https://github.com/tacplus-dev/oauth/releases/tag/v0.2.3)
+- 2026-12-07 agent issue A timed-out CLI session keeps its pending entry: the map grows and a retry with the same session id is refused (#59)
