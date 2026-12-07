@@ -906,8 +906,8 @@ mod tests {
     /// and max_age=0. Any other sign-in sends neither.
     #[tokio::test]
     async fn a_fresh_leg_sends_prompt_login_and_max_age_zero() {
-        let port = spawn_idp(ED25519_LEAF_CRT, ED25519_LEAF_KEY).await;
-        let oc = OidcClient::new(&[provider(port, ED25519_CA)], &[], 3600, "")
+        let port = spawn_idp(&tls().leaf_crt, &tls().leaf_key).await;
+        let oc = OidcClient::new(&[provider(port, &tls().ca)], &[], 3600, "")
             .await
             .expect("client");
         let fresh = oc

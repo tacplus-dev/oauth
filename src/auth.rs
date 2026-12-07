@@ -3368,7 +3368,7 @@ mod apple_signin_tests {
 
         let cfg = config(vec![apple_provider("https://appleid.apple.com")]);
         let state = auth_state(&cfg, &[], &path).await.unwrap().expect("enabled");
-        let offered: Vec<i32> = provider_infos(&state.config.providers).iter().map(|p| p.provider_index).collect();
+        let offered: Vec<i32> = provider_infos(&state.config.providers, &state.keys).iter().map(|p| p.provider_index).collect();
         assert_eq!(offered, [0], "the .p8 from the file completes the Apple provider");
         let _ = std::fs::remove_dir_all(&dir);
     }
