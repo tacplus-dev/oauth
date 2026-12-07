@@ -1,0 +1,29 @@
+# The security findings oauth accepts, read by the build's security checks
+# (looper-scan, tacplus-dev/looper README: Security checks). Each entry needs an id,
+# a reason, who decided and when it expires; an expired one fails the checks again.
+#
+# #61: CVE-2026-107494 and CVE-2026-124709 (OpenSSL 3.5.9-1~deb13u1) and CVE-2026-124851
+# (libzstd1 1.5.7+dfsg-1), HIGH, in the base debian:trixie-slim both Dockerfiles build
+# FROM (8aa5a7bf, 13.8, the tag's newest). The release stage upgrades to 3.5.10-1~deb13u1
+# and 1.5.7+dfsg-1+deb13u1 from the 20261206 snapshot and fails below them (#61), so
+# the image ships fixed, but the scan reads the FROM. Applied by the project looper
+# under Jody's gateway#75 rule (2026-11-29, an exception scoped to the pinned digest,
+# lapsing when it moves; Jody can reverse it on #61); expires 2026-12-31. A base
+# image's finding is where the image is (its reference), so the entries are scoped
+# to the digest.
+exceptions:
+  - id: CVE-2026-107494
+    where: "image debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0*"
+    reason: "#61, OpenSSL (libssl3t64, openssl-provider-legacy, openssl) in the base debian:trixie-slim lags Debian's fix; the release stage upgrades to 3.5.10-1~deb13u1 at build from the 20261206 snapshot and fails below it; lapses when the base digest moves to a build carrying it"
+    decided_by: "project looper under jodydadescott's gateway#75 rule for the Dockerfiles' bases (on #61, 2026-12-07)"
+    expires: 2026-12-31
+  - id: CVE-2026-124709
+    where: "image debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0*"
+    reason: "#61, OpenSSL (libssl3t64, openssl-provider-legacy, openssl) in the base debian:trixie-slim lags Debian's fix; the release stage upgrades to 3.5.10-1~deb13u1 at build from the 20261206 snapshot and fails below it; lapses when the base digest moves to a build carrying it"
+    decided_by: "project looper under jodydadescott's gateway#75 rule for the Dockerfiles' bases (on #61, 2026-12-07)"
+    expires: 2026-12-31
+  - id: CVE-2026-124851
+    where: "image debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0*"
+    reason: "#61, libzstd1 in the base debian:trixie-slim lags Debian's fix; the release stage upgrades to 1.5.7+dfsg-1+deb13u1 at build from the 20261206 snapshot and fails below it; lapses when the base digest moves to a build carrying it"
+    decided_by: "project looper under jodydadescott's gateway#75 rule for the Dockerfiles' bases (on #61, 2026-12-07)"
+    expires: 2026-12-31
