@@ -20,3 +20,10 @@ and its dependencies (kernel, chassis) come from their tacplus-dev homes through
 GitLab pipeline and registry; release CI is #5) and the GitLab package `registry:` block of
 `proto/dependencies.yaml`. `Dockerfile.cross` runs on the public `debian:trixie-slim`; the proto header and
 image labels name Jody Scott and tacplus.dev; examples and tests use example.com names.
+
+The port scan (tacplus-dev/looper#2) carries later SeaBeam commits in through port issues; this mark moves
+with each port. `0c3c34b3` (link mode: MintCallbackTokens binding a login through kernel's
+`Mint.CreateAccountLogin`) is not applicable (#6): tacplus kernel has no `CreateAccountLogin` (kernel#9),
+and adding a sign-in is the console presenting both logins' credentials to kernel's `UserMint.MergePeople`.
+
+Ported through `0c3c34b37b12e1c982d78d396224541efcbc94e0`.
