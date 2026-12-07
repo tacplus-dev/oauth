@@ -43,3 +43,4 @@ Append-only: add entries at the end, never edit or remove one (CI enforces it). 
 - 2026-12-02 looper release v0.2.3 (https://github.com/tacplus-dev/oauth/releases/tag/v0.2.3)
 - 2026-12-07 agent issue A timed-out CLI session keeps its pending entry: the map grows and a retry with the same session id is refused (#59)
 - 2026-12-07 agent issue Apple form_post callback appends code and state after a URL fragment (#60)
+- 2026-12-07 agent issue Cargo.lock: serde_json 1.0.149 -> 1.0.157 (RUSTSEC-2026-0649, -0650) and quinn-udp 0.5.14 -> 0.5.16 (RUSTSEC-2026-0538), lockfile-only (#28)
