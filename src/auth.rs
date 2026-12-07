@@ -29,7 +29,7 @@ use oauth_model::types::services::oauth::oauth::{
 };
 
 use crate::nonce::{generate_code_verifier, StateCodec, StatePayload};
-use crate::oidc::{ExchangeError, ExchangeErrorKind, OidcClient};
+use crate::oidc::{with_query, ExchangeError, ExchangeErrorKind, OidcClient};
 use crate::providers::{effective_providers, tenant_slices, ProviderKey, TenantSlice};
 use crate::signin_email::{DnsResolver, EmailRateLimiter, GlobalRateLimiter, IssuerFinder};
 
@@ -398,22 +398,16 @@ fn form_post_redirect(
     with_query(&payload.callback_url, &query)
 }
 
-/// `url` with `query` added to its query component, before any fragment
-/// (oauth#60): a callback like `https://app.example/cb#screen` gets
-/// `https://app.example/cb?code=...#screen`, not parameters inside the
-/// fragment. RFC 3986: the fragment starts at the first '#', and a query
-/// before it at the first '?'. The rest of the URL is kept byte for byte, so
-/// it stays the URL the allowlist approved.
-fn with_query(url: &str, query: &str) -> String {
-    let (base, fragment) = match url.split_once('#') {
-        Some((base, fragment)) => (base, Some(fragment)),
-        None => (url, None),
-    };
-    let separator = if base.contains('?') { '&' } else { '?' };
-    match fragment {
-        Some(fragment) => format!("{base}{separator}{query}#{fragment}"),
-        None => format!("{base}{separator}{query}"),
+/// The IDP's end_session_endpoint with the logout parameters. The endpoint
+/// comes from discovery and may carry a query of its own (RP-Initiated Logout
+/// 1.0 §2 allows one): the parameters join it with '&', before any fragment.
+fn logout_redirect(endpoint: &str, post_logout_redirect_url: &str, id_token_hint: &str) -> String {
+    let mut params = vec![("post_logout_redirect_uri", post_logout_redirect_url)];
+    if !id_token_hint.is_empty() {
+        params.push(("id_token_hint", id_token_hint));
     }
+    let query = serde_urlencoded::to_string(&params).unwrap_or_default();
+    with_query(endpoint, &query)
 }
 
 /// Add the first-authorization name a form_post IDP relayed through the state.
@@ -557,6 +551,25 @@ fn build_claims_struct(payload: &HashMap<String, serde_json::Value>) -> Option<w
         None
     } else {
         Some(wkt::Struct { fields })
+    }
+}
+
+#[cfg(test)]
+mod logout_redirect_tests {
+    use super::logout_redirect;
+
+    /// An end_session_endpoint without a query gets the parameters after a '?'.
+    #[test]
+    fn an_end_session_endpoint_without_a_query_gets_a_question_mark() {
+        let url = logout_redirect("https://idp.test/logout", "https://app.test/bye", "tok");
+        assert_eq!(url, "https://idp.test/logout?post_logout_redirect_uri=https%3A%2F%2Fapp.test%2Fbye&id_token_hint=tok");
+    }
+
+    /// One with a query keeps it, and the parameters join it with '&'.
+    #[test]
+    fn an_end_session_endpoint_with_a_query_gets_an_ampersand() {
+        let url = logout_redirect("https://idp.test/logout?p=B2C_1_signin", "https://app.test/bye", "");
+        assert_eq!(url, "https://idp.test/logout?p=B2C_1_signin&post_logout_redirect_uri=https%3A%2F%2Fapp.test%2Fbye");
     }
 }
 
@@ -1377,15 +1390,7 @@ impl AuthHandler for AuthImpl {
                 for i in 0..state.config.providers.len() {
                     let endpoint = state.oidc_client.end_session_endpoint(i as i32).await;
                     if !endpoint.is_empty() {
-                        let mut params = vec![(
-                            "post_logout_redirect_uri",
-                            req.post_logout_redirect_url.as_str(),
-                        )];
-                        if !req.id_token_hint.is_empty() {
-                            params.push(("id_token_hint", &req.id_token_hint));
-                        }
-                        let query = serde_urlencoded::to_string(&params).unwrap_or_default();
-                        redirect_url = format!("{endpoint}?{query}");
+                        redirect_url = logout_redirect(&endpoint, &req.post_logout_redirect_url, &req.id_token_hint);
                         break;
                     }
                 }

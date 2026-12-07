@@ -435,7 +435,7 @@ impl OidcClient {
         let query = serde_urlencoded::to_string(params)
             .map_err(|e| format!("encoding params: {e}"))?;
 
-        Ok(format!("{auth_endpoint}?{query}"))
+        Ok(with_query(&auth_endpoint, &query))
     }
 
     /// The `aud` of the client assertion a CLIENT_AUTH_FEDERATED provider
@@ -651,6 +651,27 @@ impl OidcClient {
         } else {
             String::new()
         }
+    }
+}
+
+/// `url` with `query` added to its query component, before any fragment.
+///
+/// A callback like `https://app.example/cb#screen` gets
+/// `https://app.example/cb?code=...#screen`, not parameters inside the
+/// fragment (oauth#60). An IDP endpoint that already carries a query, which
+/// OIDC Core §3.1.2.1 allows for the authorization endpoint, gets its
+/// parameters after an '&', not a second '?'. RFC 3986: the fragment starts at
+/// the first '#', and a query before it at the first '?'. The rest of the URL
+/// is kept byte for byte, so a callback stays the URL the allowlist approved.
+pub(crate) fn with_query(url: &str, query: &str) -> String {
+    let (base, fragment) = match url.split_once('#') {
+        Some((base, fragment)) => (base, Some(fragment)),
+        None => (url, None),
+    };
+    let separator = if base.contains('?') { '&' } else { '?' };
+    match fragment {
+        Some(fragment) => format!("{base}{separator}{query}#{fragment}"),
+        None => format!("{base}{separator}{query}"),
     }
 }
 
@@ -931,6 +952,52 @@ mod tests {
             .await
             .expect("Ed25519 CA chain must verify");
         assert!(url.starts_with("https://idp.test/auth?"), "got {url}");
+    }
+
+    /// An authorization endpoint without a query gets the parameters after a
+    /// '?'.
+    #[tokio::test]
+    async fn an_authorization_endpoint_without_a_query_gets_a_question_mark() {
+        let port = spawn_idp(&tls().leaf_crt, &tls().leaf_key).await;
+        let mut p = provider(port, &tls().ca);
+        p.authorization_endpoint = "https://idp.test/tenant/auth".to_string();
+        let url = discover_via_client(p).await.expect("authorize URL");
+        assert!(url.starts_with("https://idp.test/tenant/auth?response_type=code&"), "got {url}");
+        assert_eq!(url.matches('?').count(), 1, "got {url}");
+    }
+
+    /// OIDC Core §3.1.2.1 lets the authorization endpoint carry a query: the
+    /// parameters join it with '&', and the IDP still reads its own parameter.
+    #[tokio::test]
+    async fn an_authorization_endpoint_with_a_query_gets_an_ampersand() {
+        let port = spawn_idp(&tls().leaf_crt, &tls().leaf_key).await;
+        let mut p = provider(port, &tls().ca);
+        p.authorization_endpoint = "https://idp.test/auth?p=B2C_1_signin".to_string();
+        let url = discover_via_client(p).await.expect("authorize URL");
+        assert!(url.starts_with("https://idp.test/auth?p=B2C_1_signin&response_type=code&"), "got {url}");
+        assert_eq!(url.matches('?').count(), 1, "got {url}");
+        let (_, query) = url.split_once('?').unwrap();
+        let q: HashMap<String, String> = serde_urlencoded::from_str(query).expect("one query");
+        assert_eq!(q["p"], "B2C_1_signin", "got {url}");
+        assert_eq!(q["state"], "state", "got {url}");
+    }
+
+    /// The spec forbids a fragment on the endpoint, but a discovery document
+    /// or a config may carry one: the parameters go before it, not inside it.
+    #[tokio::test]
+    async fn an_authorization_endpoint_with_a_fragment_gets_the_query_before_it() {
+        let port = spawn_idp(&tls().leaf_crt, &tls().leaf_key).await;
+        for (endpoint, prefix) in [
+            ("https://idp.test/auth#x", "https://idp.test/auth?response_type=code&"),
+            ("https://idp.test/auth?p=1#x", "https://idp.test/auth?p=1&response_type=code&"),
+        ] {
+            let mut p = provider(port, &tls().ca);
+            p.authorization_endpoint = endpoint.to_string();
+            let url = discover_via_client(p).await.expect("authorize URL");
+            assert!(url.starts_with(prefix), "got {url}");
+            let (_, fragment) = url.split_once('#').expect("the fragment is kept");
+            assert_eq!(fragment, "x", "got {url}");
+        }
     }
 
     /// The MITM case: an interceptor answers on the IDP's address with a cert the
