@@ -1,11 +1,35 @@
 # OAuth Release Image
-# Layers the pre-built oauth binary onto a minimal runtime image.
+# Layers the pre-built oauth binary onto a minimal runtime image, for each
+# platform the release builds (linux/amd64 and linux/arm64, one buildx build):
+# the gates cross-build both (justfile: release-binaries) to bin/oauth-linux-<arch>,
+# and the image copies its platform's by TARGETARCH.
+
+# The launcher every service runs under (github.com/tacplus-dev/launcher): PID 1
+# that forwards signals, propagates the exit code, and kills a deadlocked child
+# on gRPC health. It comes from a pinned launcher release, each binary's sha256
+# from that release's checksums.txt: the build fails on any other binary. To move
+# it, change the version and both checksums together.
+ARG LAUNCHER_VERSION=v0.1.0
+ARG LAUNCHER_SHA256_amd64=903693ab56879b5a5b54779c3e20efa3ddd5f1269fb0c2274882befb7df69e0f
+ARG LAUNCHER_SHA256_arm64=f07933da11e08812afa87d814ecbd187087f20c2af7f62d0c1d356754643ec16
 
 # The base is a build argument: a fleet may hand in its own hardened base, the
 # default is the public one (no private registry in a public contract's repo),
 # pinned by digest, never a floating tag, so a rebuild of a commit ships the base
 # that was scanned (#36); nightly maintenance moves the digest (tacplus-dev/looper#234).
 ARG BASE_IMAGE=debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
+
+# Both launcher binaries are fetched and checked in one stage, and the final
+# stage copies its platform's.
+FROM scratch AS launcher
+ARG LAUNCHER_VERSION
+ARG LAUNCHER_SHA256_amd64
+ARG LAUNCHER_SHA256_arm64
+ADD --chmod=0755 --checksum=sha256:${LAUNCHER_SHA256_amd64} \
+    https://github.com/tacplus-dev/launcher/releases/download/${LAUNCHER_VERSION}/launcher-linux-amd64 /launcher-amd64
+ADD --chmod=0755 --checksum=sha256:${LAUNCHER_SHA256_arm64} \
+    https://github.com/tacplus-dev/launcher/releases/download/${LAUNCHER_VERSION}/launcher-linux-arm64 /launcher-arm64
+
 FROM ${BASE_IMAGE}
 
 ARG BUILD_DATE
@@ -52,13 +76,10 @@ RUN printf 'deb [check-valid-until=no] http://snapshot.debian.org/archive/%s/202
 RUN groupadd --system --gid 65532 oauth \
  && useradd --system --uid 65532 --gid 65532 --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin oauth
 
-COPY target/release/oauth /usr/local/bin/oauth
-
-# Every service runs under the launcher (github.com/tacplus-dev/launcher): PID 1
-# that forwards signals, propagates the exit code, and kills a deadlocked child
-# on gRPC health. The fleet's image pipeline puts the binary beside the Dockerfile.
+# This platform's binary (static musl), as the gates built it, and its launcher.
 ARG TARGETARCH
-COPY launcher-linux-${TARGETARCH} /usr/local/bin/launcher
+COPY bin/oauth-linux-${TARGETARCH} /usr/local/bin/oauth
+COPY --from=launcher /launcher-${TARGETARCH} /usr/local/bin/launcher
 ENV LAUNCH_CMD="oauth" HEALTH_PORT=8443
 USER 65532:65532
 ENTRYPOINT ["launcher"]

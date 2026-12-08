@@ -1,5 +1,6 @@
+# The image copies the gates' pre-built binaries, bin/oauth-linux-<arch>
+# (Dockerfile); the build tree stays out of the context.
 target/
-!target/release/oauth
 src/
 tacplus.yaml
 .git/

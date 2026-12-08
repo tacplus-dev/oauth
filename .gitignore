@@ -24,3 +24,6 @@ Thumbs.db
 
 # Claude Code
 .claude/
+
+# The gates' per-platform release binaries the image copies (justfile: release-binaries)
+bin/
