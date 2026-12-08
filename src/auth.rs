@@ -18,8 +18,10 @@ use oauth_model::types::services::oauth::oauth::{
     AuthorizeRequest, AuthorizeResponse, CallbackRequest, CallbackResponse,
     ClassifySignInEmailRequest, ClassifySignInEmailResponse, Config,
     FormPostCallbackRequest, FormPostCallbackResponse, ListProvidersResponse, LogoutRequest,
-    LogoutResponse, ProviderConfig, ProviderInfo, Secrets,
+    LogoutResponse, AuthorizeSignInDomainRequest, AuthorizeSignInDomainResponse, ProviderConfig, ProviderInfo,
+    Secrets, SignInDomainResult, SignInLeg,
 };
+use oauth_model::types::sys::signin::signin::{OidcIdp, Tenant as SigninTenant};
 use oauth_model::types::services::kernel::kernel::{
     CliTokenBrokerRequest, cli_token_broker_request, CliTokenBrokerCompleteNonce, TenantConfigEntry,
 };
@@ -28,9 +30,9 @@ use oauth_model::types::services::oauth::oauth::{
     CompleteCliAuthRequest, CompleteCliAuthResponse,
 };
 
-use crate::nonce::{generate_code_verifier, StateCodec, StatePayload};
+use crate::nonce::{generate_code_verifier, generate_nonce, Leg, StateCodec, StatePayload};
 use crate::oidc::{with_query, ExchangeError, ExchangeErrorKind, OidcClient};
-use crate::providers::{effective_providers, tenant_slices, ProviderKey, TenantSlice};
+use crate::providers::{domain_serves, effective_providers, tenant_slices, ProviderKey, ProviderOwner, TenantSlice};
 use crate::signin_email::{DnsResolver, EmailRateLimiter, GlobalRateLimiter, IssuerFinder};
 
 /// A `session_id` is completable only where its CLI session is pending.
@@ -124,6 +126,9 @@ pub struct AuthImpl {
     issuer_finder: Arc<dyn IssuerFinder>,
     sign_in_email_limiter: EmailRateLimiter,
     sign_in_global_limiter: GlobalRateLimiter,
+    /// AuthorizeSignInDomain's limits: per domain typed, and in total.
+    sign_in_domain_limiter: EmailRateLimiter,
+    sign_in_domain_global_limiter: GlobalRateLimiter,
 }
 
 /// Initialized state — created on first config delivery.
@@ -138,6 +143,9 @@ struct AuthState {
     keys: Vec<ProviderKey>,
     /// How many of `config.providers` are the fleet-wide ones.
     fleet_providers: usize,
+    /// The sign-in configuration of each tenant whose authorized IdP is
+    /// offered (a `ProviderOwner::TenantIdp` key), by tenant.
+    signin: HashMap<String, SigninTenant>,
 }
 
 /// The flow state and the two inputs it is built from: the Config in use and
@@ -236,6 +244,8 @@ impl AuthImpl {
             issuer_finder,
             sign_in_email_limiter: EmailRateLimiter::new(),
             sign_in_global_limiter: GlobalRateLimiter::new(),
+            sign_in_domain_limiter: EmailRateLimiter::new(),
+            sign_in_domain_global_limiter: GlobalRateLimiter::new(),
         }
     }
 
@@ -302,8 +312,14 @@ async fn flow_state(
     slices: &[TenantSlice],
     apple_key_p8: &str,
 ) -> Result<AuthState, Box<dyn std::error::Error>> {
-    let (keys, providers) = effective_providers(cfg, slices, apple_key_p8).into_iter().unzip();
+    let (keys, providers): (Vec<ProviderKey>, Vec<ProviderConfig>) =
+        effective_providers(cfg, slices, apple_key_p8).into_iter().unzip();
     let config = Config { providers, ..cfg.clone() };
+    let signin = slices
+        .iter()
+        .filter(|s| keys.iter().any(|k| k.owner == ProviderOwner::TenantIdp(s.tenant.clone())))
+        .filter_map(|s| Some((s.tenant.clone(), s.config.signin.clone()?)))
+        .collect();
 
     let oidc_client = OidcClient::new(
         &config.providers,
@@ -337,6 +353,7 @@ async fn flow_state(
         config,
         keys,
         fleet_providers: cfg.providers.len(),
+        signin,
     })
 }
 
@@ -1085,13 +1102,203 @@ fn complete_nonce_request(
     }
 }
 
-/// The sign-in options ListProviders answers: every enabled provider, with the
-/// index Authorize takes.
-fn provider_infos(providers: &[ProviderConfig]) -> Vec<ProviderInfo> {
+/// How far an IdP's `auth_time` may run behind the state of a fresh leg: the
+/// clocks of oauth and the IdP may differ by this much.
+const AUTH_TIME_SKEW_SECS: i64 = 60;
+
+/// The claims oauth stamps for kernel's binding step and the company sign-in.
+/// They are removed from what an IdP sent before oauth sets any of them, so an
+/// id_token cannot set one.
+const SIGNIN_LEG_CLAIM: &str = "signin_leg";
+const SIGNIN_TRANSACTION_CLAIM: &str = "signin_transaction_id";
+const SIGNIN_TENANT_CLAIM: &str = "signin_tenant";
+
+fn unix_now() -> i64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() as i64
+}
+
+/// A transaction id as sent, checked: empty is none; otherwise 32 to 128
+/// URL-safe characters (letters, digits, `-`, `_`, `.`, `~`).
+fn transaction_id(id: &str) -> Result<Option<String>, tonic::Status> {
+    if id.is_empty() {
+        return Ok(None);
+    }
+    let url_safe = id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~'));
+    if !(32..=128).contains(&id.len()) || !url_safe {
+        return Err(tonic::Status::invalid_argument(
+            "transaction_id must be 32 to 128 URL-safe characters",
+        ));
+    }
+    Ok(Some(id.to_string()))
+}
+
+/// The leg an Authorize starts, checked against the provider it names.
+///
+/// A personal leg (binding, link) is a fresh sign-in at a fleet-wide provider,
+/// the one a personal account signs in at: it needs a transaction_id, takes no
+/// caller nonce (oauth draws the leg's own) and no CLI session_id.
+fn authorize_leg(req: &AuthorizeRequest, owner: &ProviderOwner) -> Result<Leg, tonic::Status> {
+    let kind = SignInLeg::try_from(req.leg)
+        .map_err(|_| tonic::Status::invalid_argument(format!("unknown sign-in leg {}", req.leg)))?;
+    let transaction_id = transaction_id(&req.transaction_id)?;
+    if kind == SignInLeg::Unspecified {
+        return Ok(Leg { transaction_id, ..Default::default() });
+    }
+    if *owner != ProviderOwner::Fleet {
+        return Err(tonic::Status::invalid_argument("a personal sign-in leg is made at a personal account's provider"));
+    }
+    if transaction_id.is_none() {
+        return Err(tonic::Status::invalid_argument("a personal sign-in leg needs a transaction_id"));
+    }
+    if !req.nonce.is_empty() {
+        return Err(tonic::Status::invalid_argument("a personal sign-in leg takes no nonce: oauth draws its own"));
+    }
+    if !req.session_id.is_empty() {
+        return Err(tonic::Status::invalid_argument("a personal sign-in leg takes no session_id"));
+    }
+    Ok(Leg { nonce: Some(generate_nonce()), transaction_id, kind: kind as i32 })
+}
+
+/// Check what a state's leg asks of the verified id_token: the nonce oauth
+/// drew for the leg, and for a personal leg an `auth_time` no older than the
+/// state (less the clock skew), so a proof made before this leg began, a
+/// session the IdP kept, is never taken for a fresh one.
+fn check_leg(
+    leg: &Leg,
+    state_created_at: i64,
+    claims: &HashMap<String, serde_json::Value>,
+) -> Result<(), tonic::Status> {
+    if let Some(nonce) = &leg.nonce {
+        if claims.get("nonce").and_then(|v| v.as_str()) != Some(nonce.as_str()) {
+            warn!("IDP id_token does not carry the nonce of its sign-in leg");
+            return Err(tonic::Status::unauthenticated("IDP id_token nonce does not match this sign-in; sign in again"));
+        }
+    }
+    if leg.kind != SignInLeg::Unspecified as i32 {
+        let auth_time = claims.get("auth_time").and_then(|v| v.as_i64().or_else(|| v.as_f64().map(|f| f as i64)));
+        match auth_time {
+            Some(t) if t >= state_created_at - AUTH_TIME_SKEW_SECS => {}
+            _ => {
+                info!(auth_time = ?claims.get("auth_time"), state_created_at, "personal leg without a fresh auth_time");
+                return Err(tonic::Status::unauthenticated(
+                    "this step needs a fresh sign-in at the provider; sign in again",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The subject a tenant's authorized IdP proves, checked against what the
+/// tenant authorized.
+///
+/// A multi-tenant IdP's proof must come from exactly the IdP tenant the
+/// tenant authorized: the id_token's `tid` (Entra), or without one its `hd`
+/// (Google Workspace), compared case-insensitively. The subject is the
+/// tenant's `subject_claim`, which must be a string that is not
+/// address-shaped: an IdP may reassign an address.
+fn signin_idp_subject(idp: &OidcIdp, claims: &HashMap<String, serde_json::Value>) -> Result<String, tonic::Status> {
+    if idp.multi_tenant {
+        let org = claims.get("tid").or_else(|| claims.get("hd")).and_then(|v| v.as_str()).unwrap_or("");
+        if !org.eq_ignore_ascii_case(&idp.idp_tenant) {
+            warn!(issuer = %idp.issuer, idp_tenant = %idp.idp_tenant, got = %org, "proof from another IdP tenant than the one authorized");
+            return Err(tonic::Status::permission_denied(
+                "this account is not from the organization this sign-in is for",
+            ));
+        }
+    }
+    claims
+        .get(&idp.subject_claim)
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty() && !s.contains('@'))
+        .map(str::to_string)
+        .ok_or_else(|| {
+            warn!(subject_claim = %idp.subject_claim, "IDP id_token has no usable subject claim");
+            tonic::Status::unauthenticated("IDP id_token carries no usable subject")
+        })
+}
+
+/// Stamp the leg and the tenant of a company sign-in onto the mint's claims,
+/// for kernel's binding step: `signin_leg` ("binding" or "link"),
+/// `signin_transaction_id`, and `signin_tenant` for a sign-in through a
+/// tenant's authorized IdP. Whatever the IdP sent under those names is
+/// removed first.
+fn add_signin_claims(claims: &mut wkt::Struct, leg: &Leg, tenant: Option<&str>) {
+    let string_value = |s: &str| wkt::Value {
+        kind: Some(wkt::value::Kind::StringValue(s.to_string())),
+    };
+    for k in [SIGNIN_LEG_CLAIM, SIGNIN_TRANSACTION_CLAIM, SIGNIN_TENANT_CLAIM] {
+        claims.fields.remove(k);
+    }
+    let leg_name = match SignInLeg::try_from(leg.kind) {
+        Ok(SignInLeg::Binding) => Some("binding"),
+        Ok(SignInLeg::Link) => Some("link"),
+        _ => None,
+    };
+    if let Some(name) = leg_name {
+        claims.fields.insert(SIGNIN_LEG_CLAIM.to_string(), string_value(name));
+    }
+    if let Some(id) = &leg.transaction_id {
+        claims.fields.insert(SIGNIN_TRANSACTION_CLAIM.to_string(), string_value(id));
+    }
+    if let Some(tenant) = tenant {
+        claims.fields.insert(SIGNIN_TENANT_CLAIM.to_string(), string_value(tenant));
+    }
+}
+
+/// The index of the tenant sign-in IdP a typed domain is registered to, if
+/// any: the most specific registered domain that serves it (`domain_serves`).
+/// Two tenants serving it equally specifically is a conflict no tenant wins:
+/// it is logged and the domain answers as not registered.
+fn signin_domain_provider(state: &AuthState, typed: &str, now: i64) -> Option<i32> {
+    let mut best: Option<(usize, usize)> = None; // (specificity, index)
+    let mut tied = false;
+    for (i, (key, p)) in state.keys.iter().zip(&state.config.providers).enumerate() {
+        let ProviderOwner::TenantIdp(tenant) = &key.owner else { continue };
+        let Some(signin) = state.signin.get(tenant).filter(|_| p.enable) else { continue };
+        let specificity = signin
+            .domains
+            .iter()
+            .filter(|d| domain_serves(d, typed, now, signin.dns_lapse_grace_seconds))
+            .map(|d| d.name.trim_end_matches('.').len())
+            .max();
+        let Some(specificity) = specificity else { continue };
+        match best {
+            Some((b, _)) if b > specificity => {}
+            Some((b, _)) if b == specificity => tied = true,
+            _ => {
+                best = Some((specificity, i));
+                tied = false;
+            }
+        }
+    }
+    if tied {
+        warn!(domain = %typed, "more than one tenant registered this domain; it answers as not registered");
+        return None;
+    }
+    best.map(|(_, i)| i as i32)
+}
+
+/// The provider at `provider_index` if ListProviders lists it. A tenant's
+/// sign-in IdP is never listed, and Authorize answers its index as it does an
+/// unknown one, so it cannot be probed for.
+fn listed_provider(state: &AuthState, provider_index: i32) -> Result<&ProviderKey, tonic::Status> {
+    usize::try_from(provider_index)
+        .ok()
+        .and_then(|i| state.keys.get(i))
+        .filter(|k| !matches!(k.owner, ProviderOwner::TenantIdp(_)))
+        .ok_or_else(|| tonic::Status::invalid_argument(format!("unknown provider index {provider_index}")))
+}
+
+/// The sign-in options ListProviders answers: every enabled provider but the
+/// tenants' sign-in IdPs, with the index Authorize takes.
+fn provider_infos(providers: &[ProviderConfig], keys: &[ProviderKey]) -> Vec<ProviderInfo> {
     providers
         .iter()
+        .zip(keys)
         .enumerate()
-        .filter(|(_, p)| p.enable)
+        .filter(|(_, (p, k))| p.enable && !matches!(k.owner, ProviderOwner::TenantIdp(_)))
+        .map(|(i, (p, _))| (i, p))
         .map(|(i, p)| ProviderInfo {
             name: p.name.clone(),
             domains: p.domains.clone(),
@@ -1119,7 +1326,7 @@ impl AuthHandler for AuthImpl {
         };
 
         Ok(ListProvidersResponse {
-            providers: provider_infos(&state.config.providers),
+            providers: provider_infos(&state.config.providers, &state.keys),
             ..Default::default()
         })
     }
@@ -1135,9 +1342,11 @@ impl AuthHandler for AuthImpl {
         // Before anything is encoded or sent: the caller-supplied callback_url
         // becomes the IdP redirect_uri, so it must be one the operator
         // allowlisted for this provider.
+        let provider = listed_provider(state, req.provider_index)?;
         check_callback_url(&state.config, req.provider_index, &req.callback_url)?;
-        // check_callback_url resolved the index, so the provider exists.
-        let provider = &state.keys[req.provider_index as usize];
+        let leg = authorize_leg(&req, &provider.owner)?;
+        let fresh = leg.kind != SignInLeg::Unspecified as i32;
+        let nonce = leg.nonce.clone().unwrap_or_else(|| req.nonce.clone());
 
         let code_verifier = generate_code_verifier();
         let session_id = if req.session_id.is_empty() {
@@ -1148,7 +1357,7 @@ impl AuthHandler for AuthImpl {
         let encoded_state =
             state
                 .state_codec
-                .encode(provider, &req.callback_url, &code_verifier, session_id);
+                .encode_leg(provider, &req.callback_url, &code_verifier, session_id, leg);
 
         let redirect_url = state
             .oidc_client
@@ -1157,8 +1366,9 @@ impl AuthHandler for AuthImpl {
                 &encoded_state,
                 &code_verifier,
                 &req.callback_url,
-                &req.nonce,
+                &nonce,
                 &req.login_hint,
+                fresh,
             )
             .await
             .map_err(|e| tonic::Status::internal(format!("failed to build authorize URL: {e}")))?;
@@ -1188,6 +1398,57 @@ impl AuthHandler for AuthImpl {
         // tenant's sign-in option, not the route for every address at that IdP.
         let providers = guard.as_ref().map_or(&[][..], |s| &s.config.providers[..s.fleet_providers]);
         Ok(crate::signin_email::classify(self.dns_resolver.as_ref(), self.issuer_finder.as_ref(), providers, &req.email).await)
+    }
+
+    async fn authorize_sign_in_domain(
+        &self,
+        _caller: Option<&servicemanager::auth::Caller>,
+        req: AuthorizeSignInDomainRequest,
+    ) -> Result<AuthorizeSignInDomainResponse, tonic::Status> {
+        let domain = req.domain.trim_end_matches('.').to_ascii_lowercase();
+        if !self.sign_in_domain_limiter.allow(&domain, Instant::now()) {
+            return Err(tonic::Status::resource_exhausted(
+                "too many sign-in lookups for this domain, try again in a minute",
+            ));
+        }
+        if !self.sign_in_domain_global_limiter.allow(Instant::now()) {
+            return Err(tonic::Status::resource_exhausted("too many sign-in lookups, try again shortly"));
+        }
+        let guard = self.require_state().await?;
+        let state = guard.as_ref().unwrap();
+        // Checked before the lookup, against the allowlist every tenant IdP
+        // shares, so a refused callback_url says nothing about the domain.
+        if !callback_url_allowed(&state.config.tenant_redirect_uri_prefixes, &req.callback_url) {
+            warn!(callback_url = %req.callback_url, "callback_url is not in the tenant redirect allowlist");
+            return Err(tonic::Status::invalid_argument("callback_url is not permitted"));
+        }
+        let transaction_id = transaction_id(&req.transaction_id)?;
+
+        let Some(provider_index) = signin_domain_provider(state, &domain, unix_now()) else {
+            return Ok(AuthorizeSignInDomainResponse {
+                result: SignInDomainResult::NotRegistered as i32,
+                ..Default::default()
+            });
+        };
+        check_callback_url(&state.config, provider_index, &req.callback_url)?;
+        let provider = &state.keys[provider_index as usize];
+
+        // The company leg: PKCE and a nonce of its own, as every leg.
+        let nonce = generate_nonce();
+        let code_verifier = generate_code_verifier();
+        let leg = Leg { nonce: Some(nonce.clone()), transaction_id, ..Default::default() };
+        let encoded_state = state.state_codec.encode_leg(provider, &req.callback_url, &code_verifier, None, leg);
+        let redirect_url = state
+            .oidc_client
+            .build_authorize_url(provider_index, &encoded_state, &code_verifier, &req.callback_url, &nonce, "", false)
+            .await
+            .map_err(|e| tonic::Status::internal(format!("failed to build authorize URL: {e}")))?;
+
+        Ok(AuthorizeSignInDomainResponse {
+            result: SignInDomainResult::Continue as i32,
+            redirect_url,
+            ..Default::default()
+        })
     }
 
     async fn mint_callback_tokens(
@@ -1262,19 +1523,36 @@ impl AuthHandler for AuthImpl {
             verify_id_token(id_token_str, &jwks, &signing_algs, &expected_issuer, &expected_audience)?;
         let provider = &state.config.providers[provider_index as usize];
         drop_unverified_email(&mut id_claims, &provider.email_verified_claim, &provider.issuer_template);
+        check_leg(&payload.leg, payload.created_at, &id_claims)?;
 
         // The principal is the raw IDP `sub`, as-is — never the email, which is
         // reassignable and would make an email change into cross-user row
         // inheritance under the store model. No issuer prefix: one human must be
         // one principal. With no usable `sub` there is no identity to mint for.
-        let subject = id_claims
-            .get("sub")
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| {
-                tonic::Status::unauthenticated("IDP id_token carries no usable sub claim")
-            })?
-            .to_string();
+        // A tenant's authorized IdP names its own subject claim, and its proof
+        // must come from the IdP tenant it authorized.
+        let signin_tenant = match &state.keys[provider_index as usize].owner {
+            ProviderOwner::TenantIdp(tenant) => Some(tenant.as_str()),
+            _ => None,
+        };
+        let subject = match signin_tenant {
+            Some(tenant) => {
+                let idp = state
+                    .signin
+                    .get(tenant)
+                    .and_then(|s| s.idp.as_ref())
+                    .ok_or_else(|| tonic::Status::failed_precondition("this sign-in option no longer exists; sign in again"))?;
+                signin_idp_subject(idp, &id_claims)?
+            }
+            None => id_claims
+                .get("sub")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    tonic::Status::unauthenticated("IDP id_token carries no usable sub claim")
+                })?
+                .to_string(),
+        };
 
         // 6. Build claims struct from IDP token.
         let mut claims = build_claims_struct(&id_claims).unwrap_or_else(|| wkt::Struct {
@@ -1305,6 +1583,7 @@ impl AuthHandler for AuthImpl {
         add_first_authorization_name(&mut claims, &payload);
         add_provider_issuer(&mut claims, provider);
         add_email_domain(&mut claims, &provider.email_verified_claim);
+        add_signin_claims(&mut claims, &payload.leg, signin_tenant);
 
         // 7. Call kernel MintUserToken to get signed tokens.
         let mint_resp = self.kernel
@@ -1360,6 +1639,7 @@ impl AuthHandler for AuthImpl {
             callback_url: payload.callback_url,
             access_token_expires_in: access_expires_in,
             refresh_token_expires_in: refresh_expires_in,
+            transaction_id: payload.leg.transaction_id.unwrap_or_default(),
             ..Default::default()
         })
     }
@@ -2095,7 +2375,7 @@ mod callback_url_allowlist_tests {
 
         check_callback_url(&cfg, 0, LEGIT).expect("the allowlisted URL must pass the check");
         let url = client
-            .build_authorize_url(0, "state", "verifier", LEGIT, "", "")
+            .build_authorize_url(0, "state", "verifier", LEGIT, "", "", false)
             .await
             .expect("authorize URL");
         assert!(url.starts_with("https://idp.test/auth?"), "got {url}");
@@ -2146,7 +2426,7 @@ mod callback_url_allowlist_tests {
         }];
         let state = flow_state(&cfg, &slices, "").await.expect("flow state");
 
-        let offered: Vec<(String, i32)> = provider_infos(&state.config.providers)
+        let offered: Vec<(String, i32)> = provider_infos(&state.config.providers, &state.keys)
             .into_iter()
             .map(|p| (p.name, p.provider_index))
             .collect();
@@ -2286,7 +2566,8 @@ mod tenant_removal_tests {
     /// What ListProviders answers.
     async fn listed(flow: &Flow) -> Vec<(String, i32)> {
         let guard = flow.state.read().await;
-        provider_infos(&guard.as_ref().unwrap().config.providers)
+        let s = guard.as_ref().unwrap();
+        provider_infos(&s.config.providers, &s.keys)
             .into_iter()
             .map(|p| (p.name, p.provider_index))
             .collect()
@@ -2804,7 +3085,7 @@ mod apple_signin_tests {
         let verifier = generate_code_verifier();
         let state = codec.encode(&keys(&cfg)[0], SPA, &verifier, None);
         let url = client
-            .build_authorize_url(0, &state, &verifier, SPA, "", "")
+            .build_authorize_url(0, &state, &verifier, SPA, "", "", false)
             .await
             .expect("authorize URL from discovery");
         assert!(url.starts_with(&format!("{}/auth/authorize?", apple.issuer)), "got {url}");
@@ -3009,6 +3290,7 @@ mod apple_signin_tests {
             session_id: None,
             given_name: Some("Ada".to_string()),
             family_name: None,
+            leg: Leg::default(),
         };
         let mut claims = build_claims_struct(&HashMap::from([(
             "given_name".to_string(),
@@ -3034,7 +3316,7 @@ mod apple_signin_tests {
     async fn a_plain_provider_is_not_sent_form_post() {
         let cfg = config(vec![plain_provider()]);
         let client = OidcClient::new(&cfg.providers, &[], 3600, test_p8_pem()).await.unwrap();
-        let url = client.build_authorize_url(0, "s", "v", SPA, "", "").await.unwrap();
+        let url = client.build_authorize_url(0, "s", "v", SPA, "", "", false).await.unwrap();
         let q = query_of(&url);
         assert_eq!(q["redirect_uri"], SPA);
         assert!(!q.contains_key("response_mode"), "got {url}");
@@ -3086,7 +3368,7 @@ mod apple_signin_tests {
 
         let cfg = config(vec![apple_provider("https://appleid.apple.com")]);
         let state = auth_state(&cfg, &[], &path).await.unwrap().expect("enabled");
-        let offered: Vec<i32> = provider_infos(&state.config.providers).iter().map(|p| p.provider_index).collect();
+        let offered: Vec<i32> = provider_infos(&state.config.providers, &state.keys).iter().map(|p| p.provider_index).collect();
         assert_eq!(offered, [0], "the .p8 from the file completes the Apple provider");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -3140,13 +3422,13 @@ mod apple_signin_tests {
         let state = flow_state(&config(vec![no_secret, plain_provider(), apple]), &[], "")
             .await
             .expect("one provider missing its credential does not refuse the config");
-        let offered: Vec<i32> = provider_infos(&state.config.providers).iter().map(|p| p.provider_index).collect();
+        let offered: Vec<i32> = provider_infos(&state.config.providers, &state.keys).iter().map(|p| p.provider_index).collect();
         assert_eq!(offered, [1]);
         let codec = &state.state_codec;
         let st = codec.encode(&state.keys[1], SPA, "v", None);
         assert!(check_callback_url(&state.config, 1, SPA).is_ok());
-        assert!(state.oidc_client.build_authorize_url(1, &st, "v", SPA, "", "").await.is_ok());
-        assert!(state.oidc_client.build_authorize_url(0, &st, "v", SPA, "", "").await.is_err());
+        assert!(state.oidc_client.build_authorize_url(1, &st, "v", SPA, "", "", false).await.is_ok());
+        assert!(state.oidc_client.build_authorize_url(0, &st, "v", SPA, "", "", false).await.is_err());
     }
 
     /// An Apple provider has no static client secret, so the .p8 is what makes
@@ -3318,7 +3600,9 @@ mod entra_signin_tests {
                 tokio::spawn(async move {
                     let (path, body) = read_request(&mut sock).await;
                     let (status, resp) = match path.as_str() {
-                        "/common/v2.0/.well-known/openid-configuration" => ("200 OK", discovery),
+                        // Any directory's discovery: a tenant's sign-in IdP is
+                        // configured with its own directory's issuer.
+                        p if p.ends_with("/v2.0/.well-known/openid-configuration") => ("200 OK", discovery),
                         "/common/discovery/v2.0/keys" => ("200 OK", jwks),
                         "/common/oauth2/v2.0/token" => {
                             let form: HashMap<String, String> =
@@ -3419,7 +3703,7 @@ mod entra_signin_tests {
         let verifier = generate_code_verifier();
         let state = codec.encode(&ProviderKey::new(ProviderOwner::Fleet, &cfg.providers[0]), SPA, &verifier, None);
         let url = client
-            .build_authorize_url(0, &state, &verifier, SPA, "", "")
+            .build_authorize_url(0, &state, &verifier, SPA, "", "", false)
             .await
             .expect("authorize URL from discovery");
         assert!(
@@ -3496,7 +3780,7 @@ mod entra_signin_tests {
         let verifier = generate_code_verifier();
         let state = codec.encode(&ProviderKey::new(ProviderOwner::Fleet, &cfg.providers[0]), &req.callback_url, &verifier, None);
         let url = client
-            .build_authorize_url(req.provider_index, &state, &verifier, &req.callback_url, &req.nonce, &req.login_hint)
+            .build_authorize_url(req.provider_index, &state, &verifier, &req.callback_url, &req.nonce, &req.login_hint, false)
             .await
             .expect("authorize URL from discovery");
         assert_eq!(query_of(&url)["login_hint"], HINT);
@@ -4243,6 +4527,435 @@ mod entra_signin_tests {
         assert_eq!(complete.trace_id, TRACE_ID);
         assert_eq!(complete.nonce, "nonce-1");
         assert_eq!(complete.subject, ENTRA_SUB);
+    }
+
+    // ------------------------------------------------------------------
+    // Sign-in design (#15): per-tenant OIDC IdPs, the Custom domain lookup,
+    // the personal leg of the binding step and of linking.
+    // ------------------------------------------------------------------
+
+    use oauth_model::types::generated::tenant_config::tenant_config::TenantConfig;
+    use oauth_model::types::services::oauth::oauth::OAuthTenantConfig;
+    use oauth_model::types::sys::signin::signin::{Domain, DomainState, IdpProtocol};
+
+    const TXN: &str = "txn-0123456789abcdef0123456789abcdef";
+    const CONTOSO: &str = "/tenants/contoso";
+    const OID: &str = "00000000-0000-0000-66f3-3332eca7ea81";
+
+    /// Contoso's sign-in configuration: its own Entra directory (the fake's,
+    /// TID) as its authorized IdP, keyed on `oid`, and `domains`.
+    fn contoso_signin(base: &str, domains: Vec<Domain>) -> OAuthTenantConfig {
+        OAuthTenantConfig {
+            signin: Some(SigninTenant {
+                idp: Some(OidcIdp {
+                    protocol: IdpProtocol::Oidc as i32,
+                    issuer: format!("{base}/{TID}/v2.0"),
+                    client_id: CLIENT_ID.to_string(),
+                    multi_tenant: true,
+                    idp_tenant: TID.to_string(),
+                    subject_claim: "oid".to_string(),
+                    subject_non_reassignable: true,
+                    ..Default::default()
+                }),
+                domains,
+                dns_lapse_grace_seconds: 3600,
+                ..Default::default()
+            }),
+            signin_idp_client_secret: CLIENT_SECRET.to_string(),
+            ..Default::default()
+        }
+    }
+
+    fn verified(name: &str) -> Domain {
+        Domain { name: name.to_string(), state: DomainState::Verified as i32, ..Default::default() }
+    }
+
+    fn entries(slices: Vec<(&str, OAuthTenantConfig)>) -> HashMap<String, TenantConfigEntry> {
+        slices
+            .into_iter()
+            .map(|(t, oauth)| {
+                let entry = TenantConfigEntry {
+                    tenant_name: t.to_string(),
+                    config: Some(TenantConfig { oauth: Some(oauth), ..Default::default() }),
+                    ..Default::default()
+                };
+                (t.to_string(), entry)
+            })
+            .collect()
+    }
+
+    /// An AuthImpl over the fake Entra, which answers with an id_token from
+    /// directory TID with `tid` and `extra`: the fake as the fleet-wide
+    /// provider 0, a disabled keying provider 1, then the tenant slices'.
+    async fn harness(
+        tid: &str,
+        extra: Vec<(&'static str, serde_json::Value)>,
+        slices: impl FnOnce(&str) -> Vec<(&'static str, OAuthTenantConfig)>,
+    ) -> (FakeEntra, Arc<RecordingKernel>, AuthImpl) {
+        let tid = tid.to_string();
+        let entra = spawn_fake_entra(move |base| entra_id_token(&format!("{base}/{TID}/v2.0"), Some(&tid), &extra)).await;
+        let kernel = Arc::new(RecordingKernel::default());
+        let auth = AuthImpl::with_kernel(
+            Arc::clone(&kernel) as Arc<dyn Kernel>,
+            Arc::new(RwLock::new(HashMap::new())),
+            Arc::new(NoLookups),
+            Arc::new(NoLookups),
+        );
+        auth.set_tenant_configs(&entries(slices(&entra.base)));
+        let keying = ProviderConfig { enable: false, name: "google".to_string(), ..entra_provider("https://accounts.google.com") };
+        let cfg = Config {
+            tenant_redirect_uri_prefixes: vec![SPA.to_string()],
+            nonce_expire_seconds: 300,
+            ..config(vec![entra_provider(&entra.base), keying])
+        };
+        auth.apply_config(&cfg).await.unwrap();
+        (entra, kernel, auth)
+    }
+
+    /// The index of the first provider `owner` holds.
+    async fn index_of(auth: &AuthImpl, owner: &ProviderOwner) -> usize {
+        let guard = auth.flow.state.read().await;
+        guard.as_ref().unwrap().keys.iter().position(|k| &k.owner == owner).expect("the provider is offered")
+    }
+
+    /// MintCallbackTokens for a state sealed for provider `index` with `leg`,
+    /// `created_at` seconds ago.
+    async fn callback_for(auth: &AuthImpl, index: usize, leg: Leg, age: i64) -> Result<CallbackResponse, tonic::Status> {
+        let state = {
+            let guard = auth.flow.state.read().await;
+            let s = guard.as_ref().unwrap();
+            let sealed = s.state_codec.encode_leg(&s.keys[index], SPA, &generate_code_verifier(), None, leg);
+            let mut payload = s.state_codec.decode(&sealed).unwrap();
+            payload.created_at -= age;
+            s.state_codec.seal(&payload)
+        };
+        auth.mint_callback_tokens(
+            None,
+            CallbackRequest { code: ENTRA_CODE.to_string(), state, trace_id: TRACE_ID.to_string(), ..Default::default() },
+        )
+        .await
+    }
+
+    fn binding_leg(nonce: &str) -> Leg {
+        Leg { nonce: Some(nonce.to_string()), transaction_id: Some(TXN.to_string()), kind: SignInLeg::Binding as i32 }
+    }
+
+    fn authorize_request(leg: SignInLeg) -> AuthorizeRequest {
+        AuthorizeRequest {
+            provider_index: 0,
+            callback_url: SPA.to_string(),
+            leg: leg as i32,
+            transaction_id: TXN.to_string(),
+            ..Default::default()
+        }
+    }
+
+    /// The personal leg of the binding step and of linking asks the IdP for a
+    /// fresh sign-in (prompt=login, max_age=0) with PKCE and a nonce oauth
+    /// drew for the leg, and seals the nonce, the transaction and the leg into
+    /// the state.
+    #[tokio::test]
+    async fn a_personal_leg_asks_for_a_fresh_sign_in_with_its_own_nonce() {
+        let (_entra, _kernel, auth) = harness(TID, vec![], |_| vec![]).await;
+        let mut nonces = Vec::new();
+        for leg in [SignInLeg::Binding, SignInLeg::Link] {
+            let url = auth.authorize(None, authorize_request(leg)).await.expect("a personal leg").redirect_url;
+            let q = query_of(&url);
+            assert_eq!(q["prompt"], "login", "{url}");
+            assert_eq!(q["max_age"], "0", "{url}");
+            assert_eq!(q["code_challenge_method"], "S256", "{url}");
+            assert!(q["nonce"].len() >= 43, "{url}");
+            let guard = auth.flow.state.read().await;
+            let payload = guard.as_ref().unwrap().state_codec.decode(&q["state"]).unwrap();
+            assert_eq!(payload.leg.nonce.as_deref(), Some(q["nonce"].as_str()));
+            assert_eq!(payload.leg.transaction_id.as_deref(), Some(TXN));
+            assert_eq!(payload.leg.kind, leg as i32);
+            nonces.push(q["nonce"].clone());
+        }
+        assert_ne!(nonces[0], nonces[1], "a nonce per leg");
+
+        // An ordinary sign-in asks for none of it.
+        let url = auth.authorize(None, authorize_request(SignInLeg::Unspecified)).await.unwrap().redirect_url;
+        let q = query_of(&url);
+        assert!(!q.contains_key("prompt") && !q.contains_key("max_age") && !q.contains_key("nonce"), "{url}");
+    }
+
+    /// A personal leg needs a transaction, takes no caller nonce and no CLI
+    /// session, and is made at a fleet-wide provider only.
+    #[tokio::test]
+    async fn a_personal_leg_is_refused_without_its_terms() {
+        let (_entra, _kernel, auth) = harness(TID, vec![], |base| {
+            let mut listed = contoso_signin(base, vec![]);
+            listed.signin = None;
+            listed.providers = vec![oauth_model::types::services::oauth::oauth::OAuthProvider {
+                enable: true,
+                issuer_url: "https://idp.contoso.example".to_string(),
+                client_id: "contoso".to_string(),
+                client_secret: "s".to_string(),
+                ..Default::default()
+            }];
+            vec![(CONTOSO, listed)]
+        })
+        .await;
+        let tenant_listed = index_of(&auth, &ProviderOwner::Tenant(CONTOSO.to_string())).await as i32;
+        let cases = [
+            ("no transaction", AuthorizeRequest { transaction_id: String::new(), ..authorize_request(SignInLeg::Binding) }),
+            ("short transaction", AuthorizeRequest { transaction_id: "short".to_string(), ..authorize_request(SignInLeg::Link) }),
+            ("transaction not URL-safe", AuthorizeRequest { transaction_id: format!("{TXN}/x?"), ..authorize_request(SignInLeg::Link) }),
+            ("caller nonce", AuthorizeRequest { nonce: "mine".to_string(), ..authorize_request(SignInLeg::Binding) }),
+            ("CLI session", AuthorizeRequest { session_id: "s".repeat(64), ..authorize_request(SignInLeg::Binding) }),
+            ("tenant provider", AuthorizeRequest { provider_index: tenant_listed, ..authorize_request(SignInLeg::Binding) }),
+            ("unknown leg", AuthorizeRequest { leg: 9, ..authorize_request(SignInLeg::Binding) }),
+        ];
+        for (why, req) in cases {
+            let err = auth.authorize(None, req).await.expect_err(why);
+            assert_eq!(err.code(), tonic::Code::InvalidArgument, "{why}: {err:?}");
+        }
+    }
+
+    /// The personal leg's proof reaches kernel when its id_token carries the
+    /// leg's nonce and a fresh auth_time: the leg and the transaction are
+    /// stamped on the claims, auth_time passes through, and the transaction
+    /// comes back to the webapp.
+    #[tokio::test]
+    async fn a_fresh_personal_leg_reaches_kernel_with_its_transaction() {
+        let auth_time = now() - 5;
+        let (_entra, kernel, auth) =
+            harness(TID, vec![("nonce", json!("leg-nonce")), ("auth_time", json!(auth_time))], |_| vec![]).await;
+        let resp = callback_for(&auth, 0, binding_leg("leg-nonce"), 0).await.expect("a fresh leg");
+        assert_eq!(resp.transaction_id, TXN);
+        let mints = kernel.mints.lock().unwrap().clone();
+        assert_eq!(mints.len(), 1);
+        let claims = mints[0].claims.as_ref().unwrap();
+        assert_eq!(string_claim(claims, "signin_leg"), Some("binding"));
+        assert_eq!(string_claim(claims, "signin_transaction_id"), Some(TXN));
+        assert_eq!(string_claim(claims, "signin_tenant"), None, "a personal leg is no tenant's");
+        assert!(
+            matches!(claims.fields["auth_time"].kind, Some(Kind::NumberValue(t)) if t == auth_time as f64),
+            "{:?}",
+            claims.fields.get("auth_time")
+        );
+        assert_eq!(mints[0].trace_id, TRACE_ID);
+    }
+
+    /// A personal leg whose id_token is not fresh (auth_time before the leg
+    /// began, or none), or does not carry the leg's nonce, mints nothing.
+    #[tokio::test]
+    async fn a_stale_or_replayed_personal_leg_is_refused() {
+        let stale = now() - 3600;
+        let cases: [(&str, Vec<(&'static str, serde_json::Value)>, i64); 4] = [
+            ("an earlier sign-in", vec![("nonce", json!("leg-nonce")), ("auth_time", json!(stale))], 0),
+            ("no auth_time", vec![("nonce", json!("leg-nonce"))], 0),
+            ("another leg's nonce", vec![("nonce", json!("other-nonce")), ("auth_time", json!(now()))], 0),
+            ("no nonce", vec![("auth_time", json!(now()))], 0),
+        ];
+        for (why, extra, age) in cases {
+            let (_entra, kernel, auth) = harness(TID, extra, |_| vec![]).await;
+            let err = callback_for(&auth, 0, binding_leg("leg-nonce"), age).await.expect_err(why);
+            assert_eq!(err.code(), tonic::Code::Unauthenticated, "{why}: {err:?}");
+            assert!(kernel.mints.lock().unwrap().is_empty(), "{why}");
+        }
+        // Within the clock skew is fresh.
+        let (_entra, _kernel, auth) =
+            harness(TID, vec![("nonce", json!("leg-nonce")), ("auth_time", json!(now() - 100))], |_| vec![]).await;
+        callback_for(&auth, 0, binding_leg("leg-nonce"), 60).await.expect("auth_time within the skew of the state");
+    }
+
+    /// The claims kernel classifies an account by pass through unchanged:
+    /// hd, tid, acct, idp, email_verified, xms_edov and auth_time. What an IdP
+    /// sends under oauth's own sign-in claims is dropped.
+    #[tokio::test]
+    async fn the_classification_claims_pass_through_and_signin_claims_cannot_be_forged() {
+        let auth_time = now() - 30;
+        let extra = vec![
+            ("hd", json!("contoso.example")),
+            ("acct", json!(1)),
+            ("idp", json!("https://sts.windows.net/aaaabbbb-0000-cccc-1111-dddd2222eeee/")),
+            ("email_verified", json!(true)),
+            ("xms_edov", json!(true)),
+            ("auth_time", json!(auth_time)),
+            ("signin_leg", json!("binding")),
+            ("signin_transaction_id", json!("forged")),
+            ("signin_tenant", json!(CONTOSO)),
+        ];
+        let (_entra, kernel, auth) = harness(TID, extra, |_| vec![]).await;
+        let resp = callback_for(&auth, 0, Leg::default(), 0).await.expect("an ordinary sign-in");
+        assert_eq!(resp.transaction_id, "");
+        let mints = kernel.mints.lock().unwrap().clone();
+        let claims = mints[0].claims.as_ref().unwrap();
+        assert_eq!(string_claim(claims, "hd"), Some("contoso.example"));
+        assert_eq!(string_claim(claims, "tid"), Some(TID));
+        assert_eq!(string_claim(claims, "idp"), Some("https://sts.windows.net/aaaabbbb-0000-cccc-1111-dddd2222eeee/"));
+        assert!(matches!(claims.fields["acct"].kind, Some(Kind::NumberValue(v)) if v == 1.0));
+        assert!(matches!(claims.fields["email_verified"].kind, Some(Kind::BoolValue(true))));
+        assert!(matches!(claims.fields["xms_edov"].kind, Some(Kind::BoolValue(true))));
+        assert!(matches!(claims.fields["auth_time"].kind, Some(Kind::NumberValue(t)) if t == auth_time as f64));
+        for k in ["signin_leg", "signin_transaction_id", "signin_tenant"] {
+            assert!(!claims.fields.contains_key(k), "{k}");
+        }
+    }
+
+    /// The Custom choice: a verified domain answers "continue" with the
+    /// redirect to its tenant's IdP (PKCE, the leg's own nonce, no fresh
+    /// prompt), anything else "not registered", and neither names the tenant.
+    #[tokio::test]
+    async fn a_registered_domain_continues_to_its_tenants_idp() {
+        let (entra, _kernel, auth) = harness(TID, vec![], |base| {
+            let mut pending = verified("pending.example");
+            pending.state = DomainState::Pending as i32;
+            vec![(CONTOSO, contoso_signin(base, vec![verified("contoso.example"), pending]))]
+        })
+        .await;
+        let lookup = |domain: &str| AuthorizeSignInDomainRequest {
+            domain: domain.to_string(),
+            callback_url: SPA.to_string(),
+            transaction_id: TXN.to_string(),
+            ..Default::default()
+        };
+
+        let resp = auth.authorize_sign_in_domain(None, lookup("Contoso.Example")).await.unwrap();
+        assert_eq!(resp.result, SignInDomainResult::Continue as i32);
+        assert!(resp.redirect_url.starts_with(&format!("{}/common/oauth2/v2.0/authorize?", entra.base)), "{}", resp.redirect_url);
+        assert!(!resp.redirect_url.contains("contoso"), "the tenant is never named: {}", resp.redirect_url);
+        let q = query_of(&resp.redirect_url);
+        assert_eq!(q["code_challenge_method"], "S256");
+        assert!(!q.contains_key("prompt"));
+        let guard = auth.flow.state.read().await;
+        let s = guard.as_ref().unwrap();
+        let payload = s.state_codec.decode(&q["state"]).unwrap();
+        assert_eq!(payload.provider.owner, ProviderOwner::TenantIdp(CONTOSO.to_string()));
+        assert_eq!(payload.leg.nonce.as_deref(), Some(q["nonce"].as_str()));
+        assert_eq!(payload.leg.transaction_id.as_deref(), Some(TXN));
+        drop(guard);
+
+        for domain in ["pending.example", "fabrikam.example", "eng.contoso.example"] {
+            let resp = auth.authorize_sign_in_domain(None, lookup(domain)).await.unwrap();
+            assert_eq!(resp.result, SignInDomainResult::NotRegistered as i32, "{domain}");
+            assert!(resp.redirect_url.is_empty(), "{domain}");
+        }
+    }
+
+    /// A callback_url outside the tenant allowlist is refused the same way
+    /// for a registered domain and an unregistered one.
+    #[tokio::test]
+    async fn a_lookup_with_a_foreign_callback_says_nothing_of_the_domain() {
+        let (_entra, _kernel, auth) =
+            harness(TID, vec![], |base| vec![(CONTOSO, contoso_signin(base, vec![verified("contoso.example")]))]).await;
+        for domain in ["contoso.example", "fabrikam.example"] {
+            let req = AuthorizeSignInDomainRequest {
+                domain: domain.to_string(),
+                callback_url: "https://evil.example/".to_string(),
+                ..Default::default()
+            };
+            let err = auth.authorize_sign_in_domain(None, req).await.unwrap_err();
+            assert_eq!(err.code(), tonic::Code::InvalidArgument, "{domain}");
+            assert_eq!(err.message(), "callback_url is not permitted", "{domain}");
+        }
+    }
+
+    /// The lookup is rate-limited per domain: its burst, then
+    /// RESOURCE_EXHAUSTED, while another domain is still answered.
+    #[tokio::test]
+    async fn the_domain_lookup_is_rate_limited() {
+        let (_entra, _kernel, auth) = harness(TID, vec![], |_| vec![]).await;
+        let lookup = |domain: &str| AuthorizeSignInDomainRequest {
+            domain: domain.to_string(),
+            callback_url: SPA.to_string(),
+            ..Default::default()
+        };
+        for _ in 0..5 {
+            auth.authorize_sign_in_domain(None, lookup("fabrikam.example")).await.expect("within the burst");
+        }
+        let err = auth.authorize_sign_in_domain(None, lookup("FABRIKAM.example")).await.unwrap_err();
+        assert_eq!(err.code(), tonic::Code::ResourceExhausted);
+        auth.authorize_sign_in_domain(None, lookup("contoso.example")).await.expect("another domain");
+    }
+
+    /// A tenant's sign-in IdP is reached only through its domain: never
+    /// listed, and Authorize answers its index as an unknown one.
+    #[tokio::test]
+    async fn a_tenants_signin_idp_is_neither_listed_nor_authorizable() {
+        let (_entra, _kernel, auth) =
+            harness(TID, vec![], |base| vec![(CONTOSO, contoso_signin(base, vec![verified("contoso.example")]))]).await;
+        let idp = index_of(&auth, &ProviderOwner::TenantIdp(CONTOSO.to_string())).await as i32;
+        let listed = auth.list_providers(None).await.unwrap();
+        assert!(listed.providers.iter().all(|p| p.provider_index != idp), "{listed:?}");
+        let err = auth
+            .authorize(None, AuthorizeRequest { provider_index: idp, callback_url: SPA.to_string(), ..Default::default() })
+            .await
+            .unwrap_err();
+        assert_eq!(err.message(), format!("unknown provider index {idp}"));
+    }
+
+    /// A sign-in through a tenant's IdP mints for the tenant's subject claim
+    /// (`oid`), carries the tenant, and needs the leg's nonce.
+    #[tokio::test]
+    async fn a_company_sign_in_mints_for_the_tenants_subject() {
+        let extra = vec![("oid", json!(OID)), ("nonce", json!("company-nonce")), ("auth_time", json!(now()))];
+        let (_entra, kernel, auth) =
+            harness(TID, extra, |base| vec![(CONTOSO, contoso_signin(base, vec![verified("contoso.example")]))]).await;
+        let idp = index_of(&auth, &ProviderOwner::TenantIdp(CONTOSO.to_string())).await;
+        let leg = Leg { nonce: Some("company-nonce".to_string()), transaction_id: Some(TXN.to_string()), kind: 0 };
+        let resp = callback_for(&auth, idp, leg, 0).await.expect("the authorized directory");
+        assert_eq!(resp.transaction_id, TXN);
+        let mints = kernel.mints.lock().unwrap().clone();
+        assert_eq!(mints[0].subject, OID);
+        let claims = mints[0].claims.as_ref().unwrap();
+        assert_eq!(string_claim(claims, "sub"), Some(OID));
+        assert_eq!(string_claim(claims, "signin_tenant"), Some(CONTOSO));
+        assert_eq!(string_claim(claims, "signin_transaction_id"), Some(TXN));
+        assert_eq!(string_claim(claims, "signin_leg"), None);
+        assert_eq!(mints[0].trace_id, TRACE_ID);
+
+        let other = Leg { nonce: Some("another".to_string()), ..Default::default() };
+        let err = callback_for(&auth, idp, other, 0).await.unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Unauthenticated);
+    }
+
+    /// A proof from another directory than the one the tenant authorized, or
+    /// with an address-shaped subject, mints nothing.
+    #[tokio::test]
+    async fn a_company_sign_in_from_another_directory_or_an_address_subject_is_refused() {
+        let cases: [(&str, &str, &str, tonic::Code); 2] = [
+            ("another directory", OTHER_TID, OID, tonic::Code::PermissionDenied),
+            ("an address-shaped subject", TID, "ada@contoso.example", tonic::Code::Unauthenticated),
+        ];
+        for (why, tid, oid, code) in cases {
+            let (_entra, kernel, auth) = harness(tid, vec![("oid", json!(oid))], |base| {
+                vec![(CONTOSO, contoso_signin(base, vec![verified("contoso.example")]))]
+            })
+            .await;
+            let idp = index_of(&auth, &ProviderOwner::TenantIdp(CONTOSO.to_string())).await;
+            let err = callback_for(&auth, idp, Leg::default(), 0).await.expect_err(why);
+            assert_eq!(err.code(), code, "{why}: {err:?}");
+            assert!(kernel.mints.lock().unwrap().is_empty(), "{why}");
+        }
+    }
+
+    /// The most specific registered domain wins; two tenants registering the
+    /// same name equally specifically is a conflict neither wins.
+    #[tokio::test]
+    async fn the_most_specific_domain_wins_and_a_tie_wins_nothing() {
+        let (_entra, _kernel, auth) = harness(TID, vec![], |base| {
+            let mut parent = verified("contoso.example");
+            parent.include_subdomains = true;
+            let mut eng = contoso_signin(base, vec![verified("eng.contoso.example")]);
+            eng.signin.as_mut().unwrap().idp.as_mut().unwrap().idp_tenant = OTHER_TID.to_string();
+            let mut twin = contoso_signin(base, vec![verified("twin.example")]);
+            twin.signin.as_mut().unwrap().idp.as_mut().unwrap().idp_tenant = "0b1c2d3e-0000-4000-8000-000000000003".to_string();
+            let mut parent_cfg = contoso_signin(base, vec![parent, verified("twin.example")]);
+            parent_cfg.signin.as_mut().unwrap().idp.as_mut().unwrap().client_id = "parent-app".to_string();
+            twin.signin.as_mut().unwrap().idp.as_mut().unwrap().client_id = "twin-app".to_string();
+            eng.signin.as_mut().unwrap().idp.as_mut().unwrap().client_id = "eng-app".to_string();
+            vec![("/tenants/a-parent", parent_cfg), ("/tenants/b-eng", eng), ("/tenants/c-twin", twin)]
+        })
+        .await;
+        let guard = auth.flow.state.read().await;
+        let s = guard.as_ref().unwrap();
+        let owner = |typed: &str| signin_domain_provider(s, typed, now()).map(|i| s.keys[i as usize].owner.clone());
+        assert_eq!(owner("eng.contoso.example"), Some(ProviderOwner::TenantIdp("/tenants/b-eng".to_string())));
+        assert_eq!(owner("sales.contoso.example"), Some(ProviderOwner::TenantIdp("/tenants/a-parent".to_string())));
+        assert_eq!(owner("twin.example"), None);
     }
 }
 

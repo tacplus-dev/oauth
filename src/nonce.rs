@@ -39,6 +39,30 @@ pub struct StatePayload {
     pub given_name: Option<String>,
     #[serde(rename = "fn", default, skip_serializing_if = "Option::is_none")]
     pub family_name: Option<String>,
+    /// What this leg must prove beyond the code exchange.
+    #[serde(flatten)]
+    pub leg: Leg,
+}
+
+/// The sign-in leg a state belongs to: what MintCallbackTokens checks on the
+/// id_token and hands kernel with the proof. Empty for an ordinary sign-in,
+/// whose state is sealed exactly as before.
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Leg {
+    /// The nonce oauth drew for this leg; the id_token must carry it.
+    #[serde(rename = "n", default, skip_serializing_if = "Option::is_none")]
+    pub nonce: Option<String>,
+    /// The sign-in transaction the legs of the binding step share.
+    #[serde(rename = "x", default, skip_serializing_if = "Option::is_none")]
+    pub transaction_id: Option<String>,
+    /// The personal leg (oauth.SignInLeg), 0 for none: a fresh sign-in, whose
+    /// id_token's auth_time must not be older than the state.
+    #[serde(rename = "l", default, skip_serializing_if = "is_zero")]
+    pub kind: i32,
+}
+
+fn is_zero(v: &i32) -> bool {
+    *v == 0
 }
 
 /// AES-256-GCM codec for OAuth2 state parameters.
@@ -75,12 +99,25 @@ impl StateCodec {
 
     /// Encrypt state payload into a URL-safe base64 string.
     /// `session_id` is set when the flow was initiated by a CLI client.
+    #[cfg(test)]
     pub fn encode(
         &self,
         provider: &ProviderKey,
         callback_url: &str,
         code_verifier: &str,
         session_id: Option<&str>,
+    ) -> String {
+        self.encode_leg(provider, callback_url, code_verifier, session_id, Leg::default())
+    }
+
+    /// `encode` for a state that carries a leg.
+    pub fn encode_leg(
+        &self,
+        provider: &ProviderKey,
+        callback_url: &str,
+        code_verifier: &str,
+        session_id: Option<&str>,
+        leg: Leg,
     ) -> String {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -95,6 +132,7 @@ impl StateCodec {
             session_id: session_id.map(|s| s.to_string()),
             given_name: None,
             family_name: None,
+            leg,
         })
     }
 
@@ -159,6 +197,11 @@ pub fn generate_code_verifier() -> String {
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b)
 }
 
+/// Generate a leg's OIDC nonce: 256 random bits, URL-safe base64.
+pub fn generate_nonce() -> String {
+    generate_code_verifier()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -176,6 +219,7 @@ mod tests {
             session_id: Some("session".to_string()),
             given_name: None,
             family_name: None,
+            leg: Leg::default(),
         }
     }
 
@@ -208,5 +252,27 @@ mod tests {
         let nonce_buf: [u8; 12] = a[..12].try_into().unwrap();
         let plaintext = codec.cipher.decrypt(&nonce_buf.into(), &a[12..]).unwrap();
         assert_eq!(plaintext, serde_json::to_vec(&p).unwrap());
+    }
+
+    /// A leg's nonce, transaction and kind travel sealed in the state; a
+    /// state without a leg is sealed without the keys, as before.
+    #[test]
+    fn a_leg_round_trips_and_no_leg_adds_nothing() {
+        let codec = StateCodec::new(&[], "", 300);
+        let leg = Leg {
+            nonce: Some("leg-nonce".to_string()),
+            transaction_id: Some("t".repeat(32)),
+            kind: 1,
+        };
+        let p = payload();
+        let state = codec.encode_leg(&p.provider, &p.callback_url, "v", None, leg.clone());
+        assert_eq!(codec.decode(&state).unwrap().leg, leg);
+
+        let plain = serde_json::to_value(&payload()).unwrap();
+        for key in ["n", "x", "l"] {
+            assert!(plain.get(key).is_none(), "{key}: {plain}");
+        }
+        let opened = codec.decode(&codec.encode(&p.provider, &p.callback_url, "v", None)).unwrap();
+        assert_eq!(opened.leg, Leg::default());
     }
 }
