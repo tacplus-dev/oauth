@@ -46,3 +46,4 @@ Append-only: add entries at the end, never edit or remove one (CI enforces it). 
 - 2026-12-07 agent issue Cargo.lock: serde_json 1.0.149 -> 1.0.157 (RUSTSEC-2026-0649, -0650) and quinn-udp 0.5.14 -> 0.5.16 (RUSTSEC-2026-0538), lockfile-only (#28)
 - 2026-12-07 agent issue An IdP authorization or end_session endpoint that carries a query got a second '?' (#62)
 - 2026-12-08 looper issue The gates cross-build the release binary per platform (cargo-zigbuild, musl) to bin/oauth-linux-<arch>, which the Dockerfile COPYs by TARGETARCH: the first release run refused target/release/oauth (tacplus-dev/looper#287)
+- 2026-12-08 looper issue tacplus pinned to main at 5e7e5901 (its main release) instead of the tag 2.8.0, with the main-built build image 20261207-5728ae2: the release cycle pins a tacplus main build (rule 5), and the fleet refuses a release built with another tacplus than main's (fleet-seatrials ci/releases.sh, D4) (tacplus-dev/tacplus#1169)
