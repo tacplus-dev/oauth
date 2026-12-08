@@ -87,6 +87,9 @@ fn runs_under_the_pinned_launcher_release() {
         ["COPY --from=launcher /launcher-${TARGETARCH} /usr/local/bin/launcher"],
         "the image's launcher is not the pinned release's"
     );
+    // The launcher probes the chassis's plaintext health port, 8444: pointed at the TLS port (8443) without
+    // HEALTH_CA it fails every probe and kills the child after 5 min (launcher README; seatrials 2026-12-08).
+    has(r#"ENV LAUNCH_CMD="oauth" HEALTH_PORT=8444"#);
     has(r#"ENTRYPOINT ["launcher"]"#);
 }
 

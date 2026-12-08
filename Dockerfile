@@ -80,6 +80,6 @@ RUN groupadd --system --gid 65532 oauth \
 ARG TARGETARCH
 COPY bin/oauth-linux-${TARGETARCH} /usr/local/bin/oauth
 COPY --from=launcher /launcher-${TARGETARCH} /usr/local/bin/launcher
-ENV LAUNCH_CMD="oauth" HEALTH_PORT=8443
+ENV LAUNCH_CMD="oauth" HEALTH_PORT=8444
 USER 65532:65532
 ENTRYPOINT ["launcher"]
