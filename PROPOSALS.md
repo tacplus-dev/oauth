@@ -143,5 +143,16 @@ the looper then marks it `promoted` or `declined` here with the date.
   the claims kernel mints from (tacplus-dev/kernel#26 consumes them), and echoes the transaction in CallbackResponse.
   The cookie that binds the transaction to the browser, the confirmation screen naming both identities and the "show
   the IdP's host before redirecting" step are the webapp's: no repository of tacplus-dev holds that work yet.
+- **The `_tacplus.<domain>` record, part 2: registration, the re-check and the write-back** (2026-12-09, #66): part 1
+  is in (`src/signin_domain.rs`, the reader and its refusals, called by nothing). Open before part 2: (a) where
+  registration and the periodic re-check live, oauth or kernel, and who writes `Domain.state` / `lapsed_at` (oauth
+  reads `OAuthTenantConfig.signin`, kernel `KernelTenantSettings.signin`; the 12-08 grant names only client-steps and
+  Skipper as writers, so a checker marking LAPSED has no write path until tacplus-dev/tacplus#1256 lands and every
+  service re-pins); (b) whether the record is the design's point 5 proof of control of a Custom IdP; (c) where "the
+  record names another issuer, awaiting the admin" is kept and shown (a `sys/signin.proto` field re-pins every
+  service; an event or alert does not). The re-check's rules are set: a new issuer changes nothing and is reported,
+  `Refusal::is_absent` (NXDOMAIN, NODATA, no TAC1 record) starts the `dns_lapse_grace_seconds` clock, a failed lookup
+  or discovery changes nothing and is reported. A refused record that is there (malformed, conflicting, a bad
+  issuer) is not `is_absent`; whether it should count toward the lapse is part 2's call.
 
 ## Promoted / declined

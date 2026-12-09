@@ -114,6 +114,34 @@ all do the tenants' secrets key it.
 The one fleet-level knob for tenant providers is `tenant_redirect_uri_prefixes`:
 the fleet webapp's own addresses, set by the operator.
 
+## A company's own IdP: the `_tacplus.<domain>` record
+
+A company that signs in with its own OIDC IdP (not Google or Microsoft) names it
+in one TXT record under its domain (oauth#66; roadmap
+`decisions/own-idp-by-dns-txt-2026-12-08.md`):
+
+    _tacplus.example.com.  TXT  "v=TAC1;iss=https://idp.example.com"
+
+`src/signin_domain.rs` reads it: `;`-separated `name=value` tags, `v=TAC1`
+first (a record that does not start so is not ours), exactly one `iss`, names
+case-insensitive, other tags ignored. Then it fetches the issuer's
+`/.well-known/openid-configuration` (https only, public addresses only, no
+redirects, 5 s, 64 KiB) and requires its `issuer` to equal `iss` exactly. It
+refuses: no record (NXDOMAIN, NODATA or no `v=TAC1` record: the one refusal the
+lapse rule, `dns_lapse_grace_seconds`, counts); a lookup that failed (changes
+nothing, reported); a malformed record; two records naming different issuers
+(two naming the same one are one); an issuer that is not https, has userinfo, a
+query or a fragment, is an IP address, or whose host is not public; a discovery
+that fails or names another issuer. DNS carries no secret: the client id and
+secret stay in the tenant's config.
+
+The record is read at registration and on the periodic re-check, never at
+sign-in: AuthorizeSignInDomain answers from the configured domains only, and a
+test proves it makes no DNS query. A changed issuer is to be reported and never
+followed on its own. Part 2 is pending: registration, the re-check and writing
+the domain's state back (where they live, oauth or kernel, and tacplus#1256);
+nothing calls the reader yet.
+
 ## Key Files
 
 - `src/main.rs` — Server startup
@@ -121,6 +149,7 @@ the fleet webapp's own addresses, set by the operator.
 - `src/auth.rs` — OAuth flow logic
 - `src/oidc.rs` — OIDC discovery and token verification
 - `src/providers.rs` — The fleet-wide and tenant-slice provider list
+- `src/signin_domain.rs` — The `_tacplus.<domain>` TXT reader (a company's own IdP)
 - `src/session.rs` — Bidirectional session stream management
 - `src/nonce.rs` — CSRF nonce generation and validation
 

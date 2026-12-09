@@ -3458,6 +3458,7 @@ mod entra_signin_tests {
     use super::*;
     use crate::oidc::classify_token_error;
     use crate::providers::ProviderOwner;
+    use crate::signin_email::LookupError;
     use oauth_model::types::services::oauth::oauth::ClientAuth;
     use wkt::value::Kind;
     use serde_json::json;
@@ -4274,8 +4275,8 @@ mod entra_signin_tests {
         async fn mx(&self, _domain: &str) -> Result<Vec<(u16, String)>, String> {
             Err("no lookups in this test".to_string())
         }
-        async fn txt(&self, _name: &str) -> Result<Vec<String>, String> {
-            Err("no lookups in this test".to_string())
+        async fn txt(&self, _name: &str) -> Result<Vec<String>, LookupError> {
+            Err(LookupError::Failed("no lookups in this test".to_string()))
         }
     }
 
@@ -4592,14 +4593,24 @@ mod entra_signin_tests {
         extra: Vec<(&'static str, serde_json::Value)>,
         slices: impl FnOnce(&str) -> Vec<(&'static str, OAuthTenantConfig)>,
     ) -> (FakeEntra, Arc<RecordingKernel>, AuthImpl) {
+        harness_with(tid, extra, slices, Arc::new(NoLookups)).await
+    }
+
+    /// `harness`, its DNS and WebFinger answered by `lookups`.
+    async fn harness_with<L: DnsResolver + IssuerFinder + 'static>(
+        tid: &str,
+        extra: Vec<(&'static str, serde_json::Value)>,
+        slices: impl FnOnce(&str) -> Vec<(&'static str, OAuthTenantConfig)>,
+        lookups: Arc<L>,
+    ) -> (FakeEntra, Arc<RecordingKernel>, AuthImpl) {
         let tid = tid.to_string();
         let entra = spawn_fake_entra(move |base| entra_id_token(&format!("{base}/{TID}/v2.0"), Some(&tid), &extra)).await;
         let kernel = Arc::new(RecordingKernel::default());
         let auth = AuthImpl::with_kernel(
             Arc::clone(&kernel) as Arc<dyn Kernel>,
             Arc::new(RwLock::new(HashMap::new())),
-            Arc::new(NoLookups),
-            Arc::new(NoLookups),
+            Arc::clone(&lookups) as Arc<dyn DnsResolver>,
+            lookups,
         );
         auth.set_tenant_configs(&entries(slices(&entra.base)));
         let keying = ProviderConfig { enable: false, name: "google".to_string(), ..entra_provider("https://accounts.google.com") };
@@ -4833,6 +4844,51 @@ mod entra_signin_tests {
             assert_eq!(resp.result, SignInDomainResult::NotRegistered as i32, "{domain}");
             assert!(resp.redirect_url.is_empty(), "{domain}");
         }
+    }
+
+    /// Any DNS or WebFinger lookup panics.
+    struct PanicOnLookup;
+
+    #[tonic::async_trait]
+    impl DnsResolver for PanicOnLookup {
+        async fn mx(&self, domain: &str) -> Result<Vec<(u16, String)>, String> {
+            panic!("sign-in must not query DNS (MX {domain})")
+        }
+        async fn txt(&self, name: &str) -> Result<Vec<String>, LookupError> {
+            panic!("sign-in must not query DNS (TXT {name})")
+        }
+    }
+
+    #[tonic::async_trait]
+    impl IssuerFinder for PanicOnLookup {
+        async fn issuer(&self, domain: &str, _email: &str) -> Option<String> {
+            panic!("sign-in must not ask WebFinger ({domain})")
+        }
+    }
+
+    /// The Custom choice answers from the configured domains only: the
+    /// `_tacplus.<domain>` record is read at registration and on the re-check,
+    /// never at sign-in (oauth#66, oauth#15), so not even for a domain it does
+    /// not know.
+    #[tokio::test]
+    async fn the_custom_choice_makes_no_dns_query() {
+        let (_entra, _kernel, auth) = harness_with(
+            TID,
+            vec![],
+            |base| vec![(CONTOSO, contoso_signin(base, vec![verified("contoso.example")]))],
+            Arc::new(PanicOnLookup),
+        )
+        .await;
+        let lookup = |domain: &str| AuthorizeSignInDomainRequest {
+            domain: domain.to_string(),
+            callback_url: SPA.to_string(),
+            transaction_id: TXN.to_string(),
+            ..Default::default()
+        };
+        let resp = auth.authorize_sign_in_domain(None, lookup("contoso.example")).await.unwrap();
+        assert_eq!(resp.result, SignInDomainResult::Continue as i32);
+        let resp = auth.authorize_sign_in_domain(None, lookup("fabrikam.example")).await.unwrap();
+        assert_eq!(resp.result, SignInDomainResult::NotRegistered as i32);
     }
 
     /// A callback_url outside the tenant allowlist is refused the same way

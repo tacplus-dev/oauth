@@ -17,6 +17,8 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use hickory_resolver::net::{DnsError, NetError, NoRecords};
+use hickory_resolver::proto::op::ResponseCode;
 use hickory_resolver::proto::rr::RData;
 use hickory_resolver::TokioResolver;
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
@@ -59,7 +61,40 @@ const WEBFINGER_MAX_BODY: usize = 16 * 1024;
 #[tonic::async_trait]
 pub trait DnsResolver: Send + Sync {
     async fn mx(&self, domain: &str) -> Result<Vec<(u16, String)>, String>;
-    async fn txt(&self, name: &str) -> Result<Vec<String>, String>;
+    async fn txt(&self, name: &str) -> Result<Vec<String>, LookupError>;
+}
+
+/// Why a TXT lookup has no answer. The two are kept apart because a record the
+/// DNS says is gone counts toward a registered domain's lapse, and a lookup
+/// that failed says nothing about the record (oauth#66).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LookupError {
+    /// The DNS answered that there is none: NXDOMAIN (the name does not
+    /// exist) or NODATA (it exists, with no record of the type).
+    NoRecords,
+    /// The lookup failed: SERVFAIL, REFUSED, a timeout, the network.
+    Failed(String),
+}
+
+impl std::fmt::Display for LookupError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NoRecords => f.write_str("no records"),
+            Self::Failed(e) => write!(f, "lookup failed: {e}"),
+        }
+    }
+}
+
+/// The `LookupError` a resolver error is: a negative answer (NXDOMAIN, or
+/// NOERROR with no record) is `NoRecords`, anything else `Failed`.
+fn lookup_error(e: &NetError) -> LookupError {
+    match e {
+        NetError::Dns(DnsError::NoRecordsFound(NoRecords {
+            response_code: ResponseCode::NXDomain | ResponseCode::NoError,
+            ..
+        })) => LookupError::NoRecords,
+        _ => LookupError::Failed(e.to_string()),
+    }
 }
 
 #[tonic::async_trait]
@@ -79,9 +114,9 @@ impl DnsResolver for TokioResolver {
             .collect())
     }
 
-    async fn txt(&self, name: &str) -> Result<Vec<String>, String> {
+    async fn txt(&self, name: &str) -> Result<Vec<String>, LookupError> {
         // Absolute for the same reason as `mx`.
-        let lookup = self.txt_lookup(format!("{name}.")).await.map_err(|e| e.to_string())?;
+        let lookup = self.txt_lookup(format!("{name}.")).await.map_err(|e| lookup_error(&e))?;
         Ok(lookup
             .answers()
             .iter()
@@ -113,31 +148,43 @@ pub struct WebFinger {
 
 impl WebFinger {
     pub fn new(resolver: TokioResolver) -> reqwest::Result<Self> {
-        let client = reqwest::Client::builder()
-            .dns_resolver(Arc::new(PublicOnly(resolver)))
-            .no_proxy()
-            .https_only(true)
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(WEBFINGER_TIMEOUT)
-            .build()?;
-        Ok(Self { client })
+        Ok(Self { client: public_https_client(resolver, WEBFINGER_TIMEOUT)? })
     }
 
     async fn fetch(&self, domain: &str, email: &str) -> Result<Option<String>, String> {
         let url = webfinger_url(domain, email).ok_or("not a plain domain name")?;
-        let mut resp = self.client.get(url).send().await.map_err(|e| e.to_string())?;
+        let resp = self.client.get(url).send().await.map_err(|e| e.to_string())?;
         if !resp.status().is_success() {
             return Err(format!("status {}", resp.status()));
         }
-        let mut body = Vec::new();
-        while let Some(chunk) = resp.chunk().await.map_err(|e| e.to_string())? {
-            if body.len() + chunk.len() > WEBFINGER_MAX_BODY {
-                return Err("body over the cap".to_string());
-            }
-            body.extend_from_slice(&chunk);
-        }
-        Ok(jrd_issuer(&body))
+        Ok(jrd_issuer(&read_capped(resp, WEBFINGER_MAX_BODY).await?))
     }
+}
+
+/// A client for requests to a host someone outside chose: https only, every
+/// address the host resolves to must be public and the connection goes only to
+/// those (`PublicOnly`), no proxy, no redirects, the whole exchange bounded by
+/// `timeout`.
+pub(crate) fn public_https_client(resolver: TokioResolver, timeout: Duration) -> reqwest::Result<reqwest::Client> {
+    reqwest::Client::builder()
+        .dns_resolver(Arc::new(PublicOnly(resolver)))
+        .no_proxy()
+        .https_only(true)
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(timeout)
+        .build()
+}
+
+/// A response's body, refused once it passes `max` bytes.
+pub(crate) async fn read_capped(mut resp: reqwest::Response, max: usize) -> Result<Vec<u8>, String> {
+    let mut body = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(|e| e.to_string())? {
+        if body.len() + chunk.len() > max {
+            return Err("body over the cap".to_string());
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
 }
 
 #[tonic::async_trait]
@@ -176,7 +223,7 @@ impl Resolve for PublicOnly {
             let lookup = resolver.lookup_ip(format!("{}.", name.as_str())).await?;
             let addrs: Vec<IpAddr> = lookup.iter().collect();
             if addrs.is_empty() || !addrs.iter().all(|a| is_public(*a)) {
-                return Err(format!("{} resolves to a non-public address", name.as_str()).into());
+                return Err(Box::new(NonPublicAddress(name.as_str().to_string())) as _);
             }
             // Port 0: the client sets the URL's port.
             let addrs: Addrs = Box::new(addrs.into_iter().map(|a| SocketAddr::new(a, 0)));
@@ -184,6 +231,19 @@ impl Resolve for PublicOnly {
         })
     }
 }
+
+/// PublicOnly's refusal of a host: a type of its own, so a caller can tell it
+/// in a request error's `source()` chain from a network failure.
+#[derive(Debug)]
+pub(crate) struct NonPublicAddress(String);
+
+impl std::fmt::Display for NonPublicAddress {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} resolves to a non-public address", self.0)
+    }
+}
+
+impl std::error::Error for NonPublicAddress {}
 
 /// Whether `addr` is a public unicast address: not unspecified, loopback,
 /// private, unique-local, link-local, CGNAT, NAT64, multicast, broadcast, reserved,
@@ -521,11 +581,14 @@ mod tests {
                 .ok_or_else(|| format!("no records found for {domain}"))
         }
 
-        async fn txt(&self, name: &str) -> Result<Vec<String>, String> {
+        async fn txt(&self, name: &str) -> Result<Vec<String>, LookupError> {
+            if name.starts_with("_openid.txt-servfail.") {
+                return Err(LookupError::Failed("SERVFAIL".to_string()));
+            }
             self.txt
                 .get(name)
                 .map(|rs| rs.iter().map(|r| r.to_string()).collect())
-                .ok_or_else(|| format!("no records found for {name}"))
+                .ok_or(LookupError::NoRecords)
         }
     }
 
@@ -567,6 +630,7 @@ mod tests {
             ("txt-microsoft-tenant.example", vec![GOOGLE_MX]),
             ("txt-apple.example", vec![M365_MX]),
             ("txt-custom-issuer.example", vec![M365_MX]),
+            ("txt-servfail.example", vec![M365_MX]),
             ("txt-two-records.example", vec![M365_MX]),
             ("txt-v-not-first.example", vec![M365_MX]),
             ("txt-no-version.example", vec![M365_MX]),
@@ -812,6 +876,38 @@ mod tests {
         // wf-google.example has no `_openid` name: the fake fails it like NXDOMAIN.
         assert!(resolver().txt("_openid.wf-google.example").await.is_err());
         assert_eq!(answer("pat@wf-google.example", &providers()).await, (SignInMethod::Google, 1));
+    }
+
+    /// The guess treats no `_openid` record and a lookup that failed alike: both
+    /// fall through, to WebFinger and then the MX.
+    #[tokio::test]
+    async fn a_txt_lookup_failure_and_no_record_both_fall_through_to_the_mx() {
+        assert_eq!(
+            resolver().txt("_openid.txt-servfail.example").await,
+            Err(LookupError::Failed("SERVFAIL".to_string()))
+        );
+        assert_eq!(resolver().txt("_openid.m365.example").await, Err(LookupError::NoRecords));
+        let finder = finder();
+        assert_eq!(
+            SignInMethod::try_from(classify(&resolver(), &finder, &providers(), "pat@txt-servfail.example").await.method),
+            Ok(SignInMethod::Microsoft)
+        );
+        assert_eq!(answer("pat@m365.example", &providers()).await, (SignInMethod::Microsoft, 3));
+        assert_eq!(finder.calls.load(Ordering::SeqCst), 1, "a failed TXT lookup asks WebFinger");
+    }
+
+    #[test]
+    fn a_negative_answer_is_no_records_and_anything_else_a_failure() {
+        let query = || hickory_resolver::proto::op::Query::query(
+            hickory_resolver::proto::rr::Name::from_ascii("_tacplus.example.com.").unwrap(),
+            hickory_resolver::proto::rr::RecordType::TXT,
+        );
+        let no_records = |code| NetError::Dns(DnsError::NoRecordsFound(NoRecords::new(query(), code)));
+        assert_eq!(lookup_error(&no_records(ResponseCode::NXDomain)), LookupError::NoRecords);
+        assert_eq!(lookup_error(&no_records(ResponseCode::NoError)), LookupError::NoRecords);
+        assert!(matches!(lookup_error(&no_records(ResponseCode::ServFail)), LookupError::Failed(_)));
+        assert!(matches!(lookup_error(&no_records(ResponseCode::Refused)), LookupError::Failed(_)));
+        assert!(matches!(lookup_error(&NetError::Timeout), LookupError::Failed(_)));
     }
 
     #[tokio::test]
