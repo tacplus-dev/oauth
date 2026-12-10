@@ -68,6 +68,7 @@ fn is_zero(v: &i32) -> bool {
 /// Kernel keeps a pending sign-in binding for ten minutes.
 const BINDING_RECEIPT_TTL_SECS: i64 = 600;
 
+/// The company or personal leg that kernel accepted.
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum ReceiptLeg {
     Company,
@@ -75,20 +76,27 @@ pub enum ReceiptLeg {
 }
 
 /// The completed leg oauth vouches for after kernel accepts its proof.
+/// The browser returns the sealed receipt when it requests a binding view or confirms.
 #[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct BindingReceipt {
+    /// The leg this receipt proves.
     #[serde(rename = "r")]
     pub leg: ReceiptLeg,
+    /// The sign-in transaction shared by both legs.
     #[serde(rename = "x")]
     pub transaction_id: String,
+    /// Unix time in seconds when oauth issued this receipt.
     #[serde(rename = "t")]
     pub issued_at: i64,
+    /// Unix time in seconds when the IdP authenticated the user, if the token says.
     #[serde(rename = "a")]
     pub auth_time: Option<i64>,
+    /// The browser callback URL from this leg's OAuth state.
     #[serde(rename = "c")]
     pub callback_url: String,
 }
 
+/// Return the current Unix time in whole seconds.
 pub fn unix_now() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() as i64
 }
@@ -184,10 +192,12 @@ impl StateCodec {
         Ok(payload)
     }
 
+    /// Encrypt a binding receipt with the dedicated receipt key.
     pub fn seal_receipt(&self, r: &BindingReceipt) -> String {
         seal_payload(&self.receipt_cipher, r)
     }
 
+    /// Open a receipt issued within the last ten minutes. Allow up to a minute of clock skew into the future.
     pub fn open_receipt(&self, s: &str) -> Result<BindingReceipt, String> {
         let receipt: BindingReceipt = open_payload(&self.receipt_cipher, s, "binding receipt")?;
         let now = unix_now();
@@ -198,6 +208,7 @@ impl StateCodec {
     }
 }
 
+/// Encrypt the JSON payload with a fresh nonce. Encode the nonce and ciphertext as URL-safe base64.
 fn seal_payload(cipher: &Aes256Gcm, payload: &impl serde::Serialize) -> String {
     let plaintext = serde_json::to_vec(payload).unwrap();
     let nonce = Aes256Gcm::generate_nonce(&mut OsRng);
@@ -207,6 +218,7 @@ fn seal_payload(cipher: &Aes256Gcm, payload: &impl serde::Serialize) -> String {
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&out)
 }
 
+/// Decode the nonce and ciphertext, verify the ciphertext, and decrypt the JSON payload.
 fn open_payload<T: serde::de::DeserializeOwned>(cipher: &Aes256Gcm, s: &str, kind: &str) -> Result<T, String> {
     let data = base64::engine::general_purpose::URL_SAFE_NO_PAD
         .decode(s)
@@ -265,6 +277,7 @@ mod tests {
         }
     }
 
+    /// Opening a sealed receipt recovers every field.
     #[test]
     fn a_binding_receipt_round_trips() {
         let codec = StateCodec::new(&[], "key", 300);
@@ -272,6 +285,7 @@ mod tests {
         assert_eq!(codec.open_receipt(&codec.seal_receipt(&r)).unwrap(), r);
     }
 
+    /// Changing one bit of the ciphertext makes the receipt fail to open.
     #[test]
     fn a_tampered_receipt_is_refused() {
         let codec = StateCodec::new(&[], "key", 300);
@@ -281,6 +295,7 @@ mod tests {
         assert!(codec.open_receipt(&b64.encode(bytes)).is_err());
     }
 
+    /// Even a correctly sealed receipt fails to open if it is too old or too far in the future.
     #[test]
     fn expired_and_future_dated_receipts_are_refused() {
         let codec = StateCodec::new(&[], "key", 3600);
@@ -290,6 +305,7 @@ mod tests {
         }
     }
 
+    /// The receipt key cannot decrypt OAuth state, and the state key cannot decrypt a receipt.
     #[test]
     fn states_and_binding_receipts_use_separate_keys() {
         let codec = StateCodec::new(&[], "key", 300);

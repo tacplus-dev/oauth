@@ -70,6 +70,7 @@ const CLIENT_ASSERTION_LIFETIME_SECS: i64 = 300;
 #[tonic::async_trait]
 trait Kernel: Send + Sync {
     async fn mint_user_token(&self, req: &MintUserTokenRequest) -> Result<TokenMintResponse, tonic::Status>;
+    /// Ask kernel for the binding view and, on confirmation, the session tokens.
     async fn mint_bound_sign_in(&self, req: &MintBoundSignInRequest) -> Result<MintBoundSignInResponse, tonic::Status>;
     /// A token of oauth's own identity for `audience`, from
     /// MintExternalServiceToken: sub = oauth's SPIFFE ID, a fresh jti.
@@ -884,6 +885,7 @@ fn expires_in_from_token(token_proto: &oauth_model::types::sys::token::token::To
 }
 
 /// A minted token and its remaining lifetime as returned to the browser.
+/// A missing token gives an empty string and a lifetime of zero seconds.
 fn session_token(token: Option<oauth_model::types::sys::token::token::Token>, now: i64) -> (String, i64) {
     token.map(|t| {
         let expires_in = expires_in_from_token(&t, now);
@@ -891,6 +893,7 @@ fn session_token(token: Option<oauth_model::types::sys::token::token::Token>, no
     }).unwrap_or_default()
 }
 
+/// Copy the company and personal identity fields from kernel into the browser's binding view.
 fn binding_view(resp: MintBoundSignInResponse) -> SignInBindingView {
     SignInBindingView {
         tenant_namespace: resp.tenant_namespace,
@@ -1179,6 +1182,7 @@ fn authorize_leg(req: &AuthorizeRequest, owner: &ProviderOwner) -> Result<Leg, t
     Ok(Leg { nonce: Some(generate_nonce()), transaction_id, kind: kind as i32 })
 }
 
+/// Read the numeric `auth_time` claim as whole Unix seconds when present.
 fn auth_time(claims: &HashMap<String, serde_json::Value>) -> Option<i64> {
     claims.get("auth_time").and_then(|v| v.as_i64().or_else(|| v.as_f64().map(|f| f as i64)))
 }
@@ -1623,6 +1627,8 @@ impl AuthHandler for AuthImpl {
             _ => None,
         }.zip(payload.leg.transaction_id.as_ref());
         if let Some((leg, id)) = binding_leg {
+            // IdentityServiceImpl returns OK with no tokens when mintCompanySignIn opens a
+            // binding or recordPersonalBindingLeg advances it (kernel 61e8312).
             if refresh_token.is_empty() && access_token.is_empty() {
                 let view = self.kernel.mint_bound_sign_in(&MintBoundSignInRequest {
                     transaction_id: id.clone(),
@@ -1673,6 +1679,12 @@ impl AuthHandler for AuthImpl {
         })
     }
 
+    /// Open the company receipt and any personal receipt. Each must be unexpired
+    /// and match the requested transaction and its expected leg.
+    /// The personal receipt must be issued at or after the company receipt.
+    /// Its `auth_time` must be at least the company opening time minus `AUTH_TIME_SKEW_SECS`.
+    /// Confirmation requires a personal receipt or `skip_personal`.
+    /// Forward the request's `trace_id` to kernel. Only kernel supplies the identities.
     async fn mint_bound_sign_in(
         &self,
         _caller: Option<&servicemanager::auth::Caller>,
@@ -4323,7 +4335,9 @@ mod entra_signin_tests {
     #[derive(Default)]
     struct RecordingKernel {
         mints: Mutex<Vec<MintUserTokenRequest>>,
+        /// Every binding view or confirmation request that reached kernel.
         bound: Mutex<Vec<MintBoundSignInRequest>>,
+        /// Set to refuse every binding request with this status code.
         refuse_bound: Option<tonic::Code>,
         /// Each client assertion asked for: its audience and trace_id.
         assertions: Mutex<Vec<(String, String)>>,
@@ -4766,17 +4780,20 @@ mod entra_signin_tests {
         Leg { nonce: Some(nonce.to_string()), transaction_id: Some(TXN.to_string()), kind: SignInLeg::Binding as i32 }
     }
 
+    /// Set up Contoso's fake IdP with the binding nonce and a fresh authentication time.
     async fn binding_harness() -> (FakeEntra, Arc<RecordingKernel>, AuthImpl) {
         let extra = vec![("oid", json!(OID)), ("nonce", json!("leg-nonce")), ("auth_time", json!(now()))];
         harness(TID, extra, |base| vec![(CONTOSO, contoso_signin(base, vec![verified("contoso.example")]))]).await
     }
 
+    /// Run the callback that opens the test transaction through Contoso's IdP.
     async fn company_callback(auth: &AuthImpl) -> CallbackResponse {
         let index = index_of(auth, &ProviderOwner::TenantIdp(CONTOSO.to_string())).await;
         let leg = Leg { kind: SignInLeg::Unspecified as i32, ..binding_leg("leg-nonce") };
         callback_for(auth, index, leg, 0).await.unwrap()
     }
 
+    /// Build a binding view request with the supplied receipts and the test trace ID.
     fn bound_request(company: &str, personal: &str) -> BoundSignInRequest {
         BoundSignInRequest {
             transaction_id: TXN.to_string(),
@@ -4787,6 +4804,7 @@ mod entra_signin_tests {
         }
     }
 
+    /// Check that the callback returns a receipt and company details with no session tokens.
     fn assert_pending(resp: &CallbackResponse) {
         resp.validate().unwrap();
         assert!(resp.binding_pending);
@@ -4800,6 +4818,7 @@ mod entra_signin_tests {
         assert_eq!(view.company_email, "ada@contoso.example");
     }
 
+    /// Check that confirmation returns the callback URL and both tokens with their lifetimes.
     fn assert_signed_in(resp: &BoundSignInResponse) {
         resp.validate().unwrap();
         assert!(resp.signed_in);
@@ -4810,6 +4829,7 @@ mod entra_signin_tests {
         assert_eq!(resp.refresh_token_expires_in - resp.access_token_expires_in, 86400 - 3600);
     }
 
+    /// A session callback needs both tokens with positive lifetimes. A pending callback needs a receipt.
     #[test]
     fn callback_validation_requires_session_tokens_or_a_binding_receipt() {
         let session = CallbackResponse {
@@ -4842,6 +4862,7 @@ mod entra_signin_tests {
         assert!(pending.validate().is_err());
     }
 
+    /// Both receipts confirm one session. Each binding call carries the original transaction and trace ID.
     #[tokio::test]
     async fn a_company_and_personal_receipt_confirm_one_session_with_the_inbound_trace() {
         let (_entra, kernel, auth) = binding_harness().await;
@@ -4865,6 +4886,7 @@ mod entra_signin_tests {
         assert!(kernel.broker.lock().unwrap().is_empty());
     }
 
+    /// An explicit skip lets the company receipt confirm a session. The view has no personal identity.
     #[tokio::test]
     async fn skipping_the_personal_leg_mints_a_session_with_only_the_company_receipt() {
         let (_entra, kernel, auth) = binding_harness().await;
@@ -4880,6 +4902,7 @@ mod entra_signin_tests {
         assert_eq!(bound[1].trace_id, TRACE_ID);
     }
 
+    /// Both callbacks and a binding view lookup leave the session tokens empty until confirmation.
     #[tokio::test]
     async fn both_legs_and_a_binding_view_mint_nothing_before_confirmation() {
         let (_entra, kernel, auth) = binding_harness().await;
@@ -4900,6 +4923,7 @@ mod entra_signin_tests {
         assert!(bound.iter().all(|r| !r.confirm && r.trace_id == TRACE_ID && r.transaction_id == TXN));
     }
 
+    /// A receipt for another transaction or the wrong leg stops before kernel. OAuth state does too.
     #[tokio::test]
     async fn receipts_from_another_transaction_or_leg_and_oauth_state_are_refused_before_kernel() {
         use tonic::Code;
@@ -4928,6 +4952,7 @@ mod entra_signin_tests {
         }
     }
 
+    /// A malformed, expired, or wrong-key receipt on either leg returns UNAUTHENTICATED before kernel.
     #[tokio::test]
     async fn unopenable_and_expired_receipts_are_refused_before_kernel() {
         let (_entra, kernel, auth) = binding_harness().await;
@@ -4957,6 +4982,7 @@ mod entra_signin_tests {
         }
     }
 
+    /// The view lookup and the personal callback both pass through kernel's NOT_FOUND.
     #[tokio::test]
     async fn an_unknown_binding_keeps_kernels_not_found() {
         let (_entra, _, mut auth) = binding_harness().await;
@@ -4973,6 +4999,7 @@ mod entra_signin_tests {
         assert!(bound.iter().all(|r| r.trace_id == TRACE_ID && r.transaction_id == TXN));
     }
 
+    /// An early personal receipt or a missing or stale `auth_time` stops confirmation before kernel.
     #[tokio::test]
     async fn a_personal_receipt_must_be_fresh_and_issued_after_the_company_leg_opened() {
         let (_entra, kernel, auth) = binding_harness().await;
@@ -5001,6 +5028,7 @@ mod entra_signin_tests {
         }
     }
 
+    /// With only a company receipt, confirmation fails before kernel unless the caller skips the personal leg.
     #[tokio::test]
     async fn confirming_without_a_personal_receipt_or_skip_stops_before_kernel() {
         let (_entra, kernel, auth) = binding_harness().await;
@@ -5013,6 +5041,7 @@ mod entra_signin_tests {
         assert_eq!(*kernel.bound.lock().unwrap(), before);
     }
 
+    /// Empty tokens on an ordinary fleet callback fail validation without opening a binding.
     #[tokio::test]
     async fn an_ordinary_fleet_sign_in_with_empty_tokens_is_never_binding_pending() {
         let (_entra, kernel, auth) = harness(TID, vec![], |_| vec![]).await;
