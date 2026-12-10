@@ -11,12 +11,12 @@ use std::process::{Command, Stdio};
 const DOCKERFILES: &[&str] = &["Dockerfile", "Dockerfile.cross"];
 
 /// The first snapshot to carry trixie-security's OpenSSL 3.5.10-1~deb13u1 (and libzstd1's fix, 2026-11-24).
-const SNAPSHOT_SINCE: &str = "20261206T000000Z";
+const SNAPSHOT_SINCE: &str = "20261210T000000Z";
 
 /// The fixed versions every image's base must reach: packages the slim base carries.
 const FLOORS: &[&str] = &[
     "zlib1g=1:1.3.dfsg+really1.3.1-1+deb13u1",
-    "libc6=2.41-12+deb13u5",
+    "libc6=2.41-12+deb13u6",
     "libzstd1=1.5.7+dfsg-1+deb13u1",
     "libssl3t64=3.5.10-1~deb13u1",
     "openssl-provider-legacy=3.5.10-1~deb13u1",

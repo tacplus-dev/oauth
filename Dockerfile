@@ -55,13 +55,13 @@ LABEL org.opencontainers.image.created="${BUILD_DATE}" \
 # date the image (lists, caches, logs). A base a fleet hands in must carry each
 # floored package too. Move the date to take later fixes, the digest once the
 # tag carries them; tests/dockerfile_upgrade.rs checks the floors.
-RUN printf 'deb [check-valid-until=no] http://snapshot.debian.org/archive/%s/20261206T000000Z/ %s main\n' \
+RUN printf 'deb [check-valid-until=no] http://snapshot.debian.org/archive/%s/20261210T000000Z/ %s main\n' \
       debian trixie debian trixie-updates debian-security trixie-security > /tmp/snapshot.list \
  && apt="apt-get -qq -o Dir::Etc::SourceList=/tmp/snapshot.list -o Dir::Etc::SourceParts=/nonexistent -o Acquire::Retries=3" \
  && $apt update \
  && DEBIAN_FRONTEND=noninteractive $apt upgrade -y --no-install-recommends \
  && DEBIAN_FRONTEND=noninteractive $apt install -y --no-install-recommends ca-certificates \
- && for floor in zlib1g=1:1.3.dfsg+really1.3.1-1+deb13u1 libc6=2.41-12+deb13u5 libzstd1=1.5.7+dfsg-1+deb13u1 libssl3t64=3.5.10-1~deb13u1 openssl-provider-legacy=3.5.10-1~deb13u1 openssl=3.5.10-1~deb13u1; do \
+ && for floor in zlib1g=1:1.3.dfsg+really1.3.1-1+deb13u1 libc6=2.41-12+deb13u6 libzstd1=1.5.7+dfsg-1+deb13u1 libssl3t64=3.5.10-1~deb13u1 openssl-provider-legacy=3.5.10-1~deb13u1 openssl=3.5.10-1~deb13u1; do \
       have="$(dpkg-query -W -f='${Version}' "${floor%%=*}")"; \
       dpkg --compare-versions "$have" ge "${floor#*=}" \
         || { echo "${floor%%=*} $have is older than ${floor#*=} (#61)" >&2; exit 1; }; \
