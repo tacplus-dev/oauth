@@ -15,22 +15,23 @@ use oauth_model::types::sys::tokenrequest::tokenrequest::{
 };
 use oauth_model::types::services::oauth::helpers::{secrets_from_env_var, secrets_from_file};
 use oauth_model::types::services::oauth::oauth::{
-    AuthorizeRequest, AuthorizeResponse, CallbackRequest, CallbackResponse,
+    AuthorizeRequest, AuthorizeResponse, BoundSignInRequest, BoundSignInResponse, CallbackRequest, CallbackResponse,
     ClassifySignInEmailRequest, ClassifySignInEmailResponse, Config,
     FormPostCallbackRequest, FormPostCallbackResponse, ListProvidersResponse, LogoutRequest,
     LogoutResponse, AuthorizeSignInDomainRequest, AuthorizeSignInDomainResponse, ProviderConfig, ProviderInfo,
-    Secrets, SignInDomainResult, SignInLeg,
+    Secrets, SignInBindingView, SignInDomainResult, SignInLeg,
 };
 use oauth_model::types::sys::signin::signin::{OidcIdp, Tenant as SigninTenant};
 use oauth_model::types::services::kernel::kernel::{
-    CliTokenBrokerRequest, cli_token_broker_request, CliTokenBrokerCompleteNonce, TenantConfigEntry,
+    CliTokenBrokerRequest, cli_token_broker_request, CliTokenBrokerCompleteNonce, MintBoundSignInRequest,
+    MintBoundSignInResponse, TenantConfigEntry,
 };
 use oauth_model::s2sm::internal::grpc::clients::services::kernel::cli_token_broker::BrokerStreamBidiHandle;
 use oauth_model::types::services::oauth::oauth::{
     CompleteCliAuthRequest, CompleteCliAuthResponse,
 };
 
-use crate::nonce::{generate_code_verifier, generate_nonce, Leg, StateCodec, StatePayload};
+use crate::nonce::{generate_code_verifier, generate_nonce, unix_now, BindingReceipt, Leg, ReceiptLeg, StateCodec, StatePayload};
 use crate::oidc::{with_query, ExchangeError, ExchangeErrorKind, OidcClient};
 use crate::providers::{domain_serves, effective_providers, tenant_slices, ProviderKey, ProviderOwner, TenantSlice};
 use crate::signin_email::{DnsResolver, EmailRateLimiter, GlobalRateLimiter, IssuerFinder};
@@ -61,7 +62,7 @@ async fn check_pending_session(
 /// 600 seconds.
 const CLIENT_ASSERTION_LIFETIME_SECS: i64 = 300;
 
-/// Kernel, as the sign-in handlers call it: MintUserToken, the client
+/// Kernel, as the sign-in handlers call it: MintUserToken, MintBoundSignIn, the client
 /// assertion of a federated provider, and the CliTokenBroker stream.
 ///
 /// A trait so the tests can run a handler and see what reaches kernel; the
@@ -69,6 +70,7 @@ const CLIENT_ASSERTION_LIFETIME_SECS: i64 = 300;
 #[tonic::async_trait]
 trait Kernel: Send + Sync {
     async fn mint_user_token(&self, req: &MintUserTokenRequest) -> Result<TokenMintResponse, tonic::Status>;
+    async fn mint_bound_sign_in(&self, req: &MintBoundSignInRequest) -> Result<MintBoundSignInResponse, tonic::Status>;
     /// A token of oauth's own identity for `audience`, from
     /// MintExternalServiceToken: sub = oauth's SPIFFE ID, a fresh jti.
     async fn mint_client_assertion(&self, audience: &str, trace_id: &str) -> Result<String, tonic::Status>;
@@ -86,6 +88,10 @@ struct ClusterKernel {
 impl Kernel for ClusterKernel {
     async fn mint_user_token(&self, req: &MintUserTokenRequest) -> Result<TokenMintResponse, tonic::Status> {
         Ok(self.sm.s2s().kernel().mint_client().mint_user_token(req.clone()).await?.into_inner())
+    }
+
+    async fn mint_bound_sign_in(&self, req: &MintBoundSignInRequest) -> Result<MintBoundSignInResponse, tonic::Status> {
+        Ok(self.sm.s2s().kernel().mint_client().mint_bound_sign_in(req.clone()).await?.into_inner())
     }
 
     async fn mint_client_assertion(&self, audience: &str, trace_id: &str) -> Result<String, tonic::Status> {
@@ -877,6 +883,25 @@ fn expires_in_from_token(token_proto: &oauth_model::types::sys::token::token::To
     0
 }
 
+/// A minted token and its remaining lifetime as returned to the browser.
+fn session_token(token: Option<oauth_model::types::sys::token::token::Token>, now: i64) -> (String, i64) {
+    token.map(|t| {
+        let expires_in = expires_in_from_token(&t, now);
+        (t.base64, expires_in)
+    }).unwrap_or_default()
+}
+
+fn binding_view(resp: MintBoundSignInResponse) -> SignInBindingView {
+    SignInBindingView {
+        tenant_namespace: resp.tenant_namespace,
+        company_email: resp.company_email,
+        personal_idp_id: resp.personal_idp_id,
+        personal_email: resp.personal_email,
+        personal_has_account: resp.personal_has_account,
+        ..Default::default()
+    }
+}
+
 /// Check a caller-supplied `callback_url` against a provider's configured
 /// redirect allowlist.
 ///
@@ -995,14 +1020,13 @@ fn exchange_status(e: ExchangeError) -> tonic::Status {
     }
 }
 
-/// The status MintCallbackTokens answers for a failed kernel MintUserToken,
-/// logged.
+/// The status a sign-in handler answers for a failed kernel mint RPC, logged.
 ///
 /// Kernel refusing the session (a sign-in no tenant claims is
 /// PERMISSION_DENIED) is the caller's to act on, not an internal error: its
 /// code and message pass through, and the gateway maps them to a 4xx. Kernel
 /// unreachable stays UNAVAILABLE; anything else is INTERNAL.
-fn kernel_mint_status(e: tonic::Status) -> tonic::Status {
+fn kernel_mint_status(rpc: &str, e: tonic::Status) -> tonic::Status {
     use tonic::Code;
     match e.code() {
         Code::PermissionDenied
@@ -1010,15 +1034,15 @@ fn kernel_mint_status(e: tonic::Status) -> tonic::Status {
         | Code::FailedPrecondition
         | Code::InvalidArgument
         | Code::NotFound => {
-            info!(code = ?e.code(), error = %e.message(), "kernel MintUserToken refused the session");
+            info!(rpc, code = ?e.code(), error = %e.message(), "kernel refused the session");
             tonic::Status::new(e.code(), e.message())
         }
         Code::Unavailable => {
-            warn!(error = %e, "kernel MintUserToken failed: kernel unavailable");
+            warn!(rpc, error = %e, "kernel mint failed: kernel unavailable");
             tonic::Status::unavailable(format!("kernel token mint failed: {}", e.message()))
         }
         _ => {
-            warn!(error = %e, "kernel MintUserToken failed");
+            warn!(rpc, error = %e, "kernel mint failed");
             tonic::Status::internal(format!("kernel token mint failed: {e}"))
         }
     }
@@ -1113,10 +1137,6 @@ const SIGNIN_LEG_CLAIM: &str = "signin_leg";
 const SIGNIN_TRANSACTION_CLAIM: &str = "signin_transaction_id";
 const SIGNIN_TENANT_CLAIM: &str = "signin_tenant";
 
-fn unix_now() -> i64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() as i64
-}
-
 /// A transaction id as sent, checked: empty is none; otherwise 32 to 128
 /// URL-safe characters (letters, digits, `-`, `_`, `.`, `~`).
 fn transaction_id(id: &str) -> Result<Option<String>, tonic::Status> {
@@ -1159,6 +1179,10 @@ fn authorize_leg(req: &AuthorizeRequest, owner: &ProviderOwner) -> Result<Leg, t
     Ok(Leg { nonce: Some(generate_nonce()), transaction_id, kind: kind as i32 })
 }
 
+fn auth_time(claims: &HashMap<String, serde_json::Value>) -> Option<i64> {
+    claims.get("auth_time").and_then(|v| v.as_i64().or_else(|| v.as_f64().map(|f| f as i64)))
+}
+
 /// Check what a state's leg asks of the verified id_token: the nonce oauth
 /// drew for the leg, and for a personal leg an `auth_time` no older than the
 /// state (less the clock skew), so a proof made before this leg began, a
@@ -1175,8 +1199,7 @@ fn check_leg(
         }
     }
     if leg.kind != SignInLeg::Unspecified as i32 {
-        let auth_time = claims.get("auth_time").and_then(|v| v.as_i64().or_else(|| v.as_f64().map(|f| f as i64)));
-        match auth_time {
+        match auth_time(claims) {
             Some(t) if t >= state_created_at - AUTH_TIME_SKEW_SECS => {}
             _ => {
                 info!(auth_time = ?claims.get("auth_time"), state_created_at, "personal leg without a fresh auth_time");
@@ -1589,40 +1612,46 @@ impl AuthHandler for AuthImpl {
         let mint_resp = self.kernel
             .mint_user_token(&idp_mint_request(&subject, claims.clone(), &req.trace_id))
             .await
-            .map_err(kernel_mint_status)?;
+            .map_err(|e| kernel_mint_status("MintUserToken", e))?;
 
-        // 8. Compute expires_in from the tokens.
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs() as i64;
+        let now = unix_now();
+        let (refresh_token, refresh_expires_in) = session_token(mint_resp.refresh_token, now);
+        let (access_token, access_expires_in) = session_token(mint_resp.access_token, now);
+        let binding_leg = match SignInLeg::try_from(payload.leg.kind) {
+            Ok(SignInLeg::Unspecified) if signin_tenant.is_some() => Some(ReceiptLeg::Company),
+            Ok(SignInLeg::Binding) => Some(ReceiptLeg::Personal),
+            _ => None,
+        }.zip(payload.leg.transaction_id.as_ref());
+        if let Some((leg, id)) = binding_leg {
+            if refresh_token.is_empty() && access_token.is_empty() {
+                let view = self.kernel.mint_bound_sign_in(&MintBoundSignInRequest {
+                    transaction_id: id.clone(),
+                    trace_id: req.trace_id.clone(),
+                    ..Default::default()
+                }).await.map_err(|e| kernel_mint_status("MintBoundSignIn", e))?;
+                let receipt = state.state_codec.seal_receipt(&BindingReceipt {
+                    leg,
+                    transaction_id: id.clone(),
+                    issued_at: now,
+                    auth_time: auth_time(&id_claims),
+                    callback_url: payload.callback_url.clone(),
+                });
+                info!(?leg, trace_id = %req.trace_id, "kernel accepted sign-in binding leg");
+                return Ok(CallbackResponse {
+                    binding_pending: true,
+                    binding_receipt: receipt,
+                    binding: Some(binding_view(view)),
+                    transaction_id: id.clone(),
+                    callback_url: payload.callback_url,
+                    ..Default::default()
+                });
+            }
+        }
 
-        let refresh_token = mint_resp
-            .refresh_token
-            .as_ref()
-            .map(|t| t.base64.clone())
-            .unwrap_or_default();
-        let access_token = mint_resp
-            .access_token
-            .as_ref()
-            .map(|t| t.base64.clone())
-            .unwrap_or_default();
-
-        let refresh_expires_in = mint_resp
-            .refresh_token
-            .as_ref()
-            .map(|t| expires_in_from_token(t, now))
-            .unwrap_or(0);
-        let access_expires_in = mint_resp
-            .access_token
-            .as_ref()
-            .map(|t| expires_in_from_token(t, now))
-            .unwrap_or(0);
-
-        // 9. If this was a CLI-originated flow, complete the nonce via the
+        // If this was a CLI-originated flow, complete the nonce via the
         // kernel CliTokenBroker. Kernel matches the nonce, mints the token,
         // and delivers it to the oauth instance holding the CLI stream.
-        if let Some(session_id) = &payload.session_id {
+        if let Some(session_id) = payload.session_id.as_ref().filter(|_| binding_leg.is_none()) {
             self.kernel.broker_send(&complete_nonce_request(session_id, &subject, claims, &req.trace_id)).await.map_err(|e| {
                 warn!(session_id = %session_id, error = %e, "failed to complete CLI nonce via broker");
                 tonic::Status::internal(format!("failed to complete CLI nonce: {e}"))
@@ -1642,6 +1671,61 @@ impl AuthHandler for AuthImpl {
             transaction_id: payload.leg.transaction_id.unwrap_or_default(),
             ..Default::default()
         })
+    }
+
+    async fn mint_bound_sign_in(
+        &self,
+        _caller: Option<&servicemanager::auth::Caller>,
+        req: BoundSignInRequest,
+    ) -> Result<BoundSignInResponse, tonic::Status> {
+        let guard = self.require_state().await?;
+        let state = guard.as_ref().unwrap();
+        let id = transaction_id(&req.transaction_id)?
+            .ok_or_else(|| tonic::Status::invalid_argument("a sign-in binding needs a transaction_id"))?;
+        let open_leg = |sealed: &str, leg| {
+            let receipt = state.state_codec.open_receipt(sealed).map_err(|_| {
+                tonic::Status::unauthenticated("this sign-in has expired or is not this browser's; sign in again")
+            })?;
+            if receipt.leg != leg || receipt.transaction_id != id {
+                return Err(tonic::Status::permission_denied("receipt does not belong to this sign-in leg"));
+            }
+            Ok(receipt)
+        };
+        let company = open_leg(&req.company_receipt, ReceiptLeg::Company)?;
+        if !req.personal_receipt.is_empty() {
+            let personal = open_leg(&req.personal_receipt, ReceiptLeg::Personal)?;
+            if personal.issued_at < company.issued_at
+                || !personal.auth_time.is_some_and(|t| t >= company.issued_at - AUTH_TIME_SKEW_SECS)
+            {
+                return Err(tonic::Status::permission_denied("this binding needs a fresh personal sign-in"));
+            }
+        } else if req.confirm && !req.skip_personal {
+            return Err(tonic::Status::failed_precondition("sign in with your personal account first, or choose to skip it"));
+        }
+
+        let mut resp = self.kernel.mint_bound_sign_in(&MintBoundSignInRequest {
+            transaction_id: id,
+            confirm: req.confirm,
+            skip_personal: req.skip_personal,
+            trace_id: req.trace_id,
+            ..Default::default()
+        }).await.map_err(|e| kernel_mint_status("MintBoundSignIn", e))?;
+        let mut session = BoundSignInResponse {
+            callback_url: company.callback_url,
+            ..Default::default()
+        };
+        if req.confirm {
+            let tokens = resp.tokens.take().unwrap_or_default();
+            let now = unix_now();
+            (session.refresh_token, session.refresh_token_expires_in) = session_token(tokens.refresh_token, now);
+            (session.access_token, session.access_token_expires_in) = session_token(tokens.access_token, now);
+            if session.refresh_token.is_empty() || session.access_token.is_empty() {
+                return Err(tonic::Status::internal("kernel bound the sign-in but minted no session"));
+            }
+            session.signed_in = true;
+        }
+        session.binding = Some(binding_view(resp));
+        Ok(session)
     }
 
     async fn broker_form_post_callback(
@@ -4235,10 +4319,12 @@ mod entra_signin_tests {
     }
 
     /// Kernel as the handler tests see it: it records every request that
-    /// reaches it and mints nothing.
+    /// reaches it and mints a session only for a confirmed binding.
     #[derive(Default)]
     struct RecordingKernel {
         mints: Mutex<Vec<MintUserTokenRequest>>,
+        bound: Mutex<Vec<MintBoundSignInRequest>>,
+        refuse_bound: Option<tonic::Code>,
         /// Each client assertion asked for: its audience and trace_id.
         assertions: Mutex<Vec<(String, String)>>,
         /// Set to refuse every client assertion with this code.
@@ -4251,6 +4337,35 @@ mod entra_signin_tests {
         async fn mint_user_token(&self, req: &MintUserTokenRequest) -> Result<TokenMintResponse, tonic::Status> {
             self.mints.lock().unwrap().push(req.clone());
             Ok(TokenMintResponse::default())
+        }
+
+        async fn mint_bound_sign_in(&self, req: &MintBoundSignInRequest) -> Result<MintBoundSignInResponse, tonic::Status> {
+            self.bound.lock().unwrap().push(req.clone());
+            if let Some(code) = self.refuse_bound {
+                return Err(tonic::Status::new(code, "unknown binding transaction"));
+            }
+            let issued_at = unix_now();
+            let token = |base64: &str, lifetime: i64| oauth_model::types::sys::token::token::Token {
+                base64: base64.to_string(),
+                payload: HashMap::from([("exp".to_string(), (issued_at + lifetime).to_string())]),
+                ..Default::default()
+            };
+            let mut resp = MintBoundSignInResponse {
+                tenant_namespace: CONTOSO.to_string(),
+                company_email: "ada@contoso.example".to_string(),
+                tokens: req.confirm.then(|| TokenMintResponse {
+                    access_token: Some(token("access", 3600)),
+                    refresh_token: Some(token("refresh", 86400)),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            if !req.skip_personal {
+                resp.personal_idp_id = "google".to_string();
+                resp.personal_email = "ada@gmail.example".to_string();
+                resp.personal_has_account = true;
+            }
+            Ok(resp)
         }
 
         async fn mint_client_assertion(&self, audience: &str, trace_id: &str) -> Result<String, tonic::Status> {
@@ -4651,6 +4766,263 @@ mod entra_signin_tests {
         Leg { nonce: Some(nonce.to_string()), transaction_id: Some(TXN.to_string()), kind: SignInLeg::Binding as i32 }
     }
 
+    async fn binding_harness() -> (FakeEntra, Arc<RecordingKernel>, AuthImpl) {
+        let extra = vec![("oid", json!(OID)), ("nonce", json!("leg-nonce")), ("auth_time", json!(now()))];
+        harness(TID, extra, |base| vec![(CONTOSO, contoso_signin(base, vec![verified("contoso.example")]))]).await
+    }
+
+    async fn company_callback(auth: &AuthImpl) -> CallbackResponse {
+        let index = index_of(auth, &ProviderOwner::TenantIdp(CONTOSO.to_string())).await;
+        let leg = Leg { kind: SignInLeg::Unspecified as i32, ..binding_leg("leg-nonce") };
+        callback_for(auth, index, leg, 0).await.unwrap()
+    }
+
+    fn bound_request(company: &str, personal: &str) -> BoundSignInRequest {
+        BoundSignInRequest {
+            transaction_id: TXN.to_string(),
+            company_receipt: company.to_string(),
+            personal_receipt: personal.to_string(),
+            trace_id: TRACE_ID.to_string(),
+            ..Default::default()
+        }
+    }
+
+    fn assert_pending(resp: &CallbackResponse) {
+        resp.validate().unwrap();
+        assert!(resp.binding_pending);
+        assert!(!resp.binding_receipt.is_empty());
+        assert_eq!(resp.transaction_id, TXN);
+        assert_eq!(resp.callback_url, SPA);
+        assert!(resp.refresh_token.is_empty() && resp.access_token.is_empty());
+        assert_eq!((resp.access_token_expires_in, resp.refresh_token_expires_in), (0, 0));
+        let view = resp.binding.as_ref().unwrap();
+        assert_eq!(view.tenant_namespace, CONTOSO);
+        assert_eq!(view.company_email, "ada@contoso.example");
+    }
+
+    fn assert_signed_in(resp: &BoundSignInResponse) {
+        resp.validate().unwrap();
+        assert!(resp.signed_in);
+        assert_eq!(resp.callback_url, SPA);
+        assert_eq!(resp.refresh_token, "refresh");
+        assert_eq!(resp.access_token, "access");
+        assert!((1..=3600).contains(&resp.access_token_expires_in));
+        assert_eq!(resp.refresh_token_expires_in - resp.access_token_expires_in, 86400 - 3600);
+    }
+
+    #[test]
+    fn callback_validation_requires_session_tokens_or_a_binding_receipt() {
+        let session = CallbackResponse {
+            callback_url: SPA.to_string(),
+            refresh_token: "refresh".to_string(),
+            access_token: "access".to_string(),
+            access_token_expires_in: 3600,
+            refresh_token_expires_in: 86400,
+            ..Default::default()
+        };
+        session.validate().unwrap();
+        for incomplete in [
+            CallbackResponse { refresh_token: String::new(), ..session.clone() },
+            CallbackResponse { access_token: String::new(), ..session.clone() },
+            CallbackResponse { access_token_expires_in: 0, ..session.clone() },
+            CallbackResponse { refresh_token_expires_in: 0, ..session.clone() },
+            CallbackResponse { access_token_expires_in: -1, ..session.clone() },
+            CallbackResponse { refresh_token_expires_in: -1, ..session },
+        ] {
+            assert!(incomplete.validate().is_err(), "{incomplete:?}");
+        }
+        let mut pending = CallbackResponse {
+            binding_pending: true,
+            binding_receipt: "receipt".to_string(),
+            callback_url: SPA.to_string(),
+            ..Default::default()
+        };
+        pending.validate().unwrap();
+        pending.binding_receipt.clear();
+        assert!(pending.validate().is_err());
+    }
+
+    #[tokio::test]
+    async fn a_company_and_personal_receipt_confirm_one_session_with_the_inbound_trace() {
+        let (_entra, kernel, auth) = binding_harness().await;
+        let company = company_callback(&auth).await;
+        assert_pending(&company);
+        let personal = callback_for(&auth, 0, binding_leg("leg-nonce"), 0).await.unwrap();
+        assert_pending(&personal);
+        let req = BoundSignInRequest { confirm: true, ..bound_request(&company.binding_receipt, &personal.binding_receipt) };
+        let resp = auth.mint_bound_sign_in(None, req).await.unwrap();
+        assert_signed_in(&resp);
+        let view = resp.binding.unwrap();
+        assert_eq!(view.tenant_namespace, CONTOSO);
+        assert_eq!(view.company_email, "ada@contoso.example");
+        assert_eq!(view.personal_idp_id, "google");
+        assert_eq!(view.personal_email, "ada@gmail.example");
+        assert!(view.personal_has_account);
+
+        let bound = kernel.bound.lock().unwrap();
+        assert_eq!(bound.iter().map(|r| r.confirm).collect::<Vec<_>>(), [false, false, true]);
+        assert!(bound.iter().all(|r| r.trace_id == TRACE_ID && r.transaction_id == TXN && !r.skip_personal));
+        assert!(kernel.broker.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn skipping_the_personal_leg_mints_a_session_with_only_the_company_receipt() {
+        let (_entra, kernel, auth) = binding_harness().await;
+        let company = company_callback(&auth).await;
+        let req = BoundSignInRequest { confirm: true, skip_personal: true, ..bound_request(&company.binding_receipt, "") };
+        let resp = auth.mint_bound_sign_in(None, req).await.unwrap();
+        assert_signed_in(&resp);
+        let view = resp.binding.unwrap();
+        assert!(view.personal_idp_id.is_empty() && view.personal_email.is_empty() && !view.personal_has_account);
+        let bound = kernel.bound.lock().unwrap();
+        assert_eq!(bound.len(), 2);
+        assert!(bound[1].confirm && bound[1].skip_personal);
+        assert_eq!(bound[1].trace_id, TRACE_ID);
+    }
+
+    #[tokio::test]
+    async fn both_legs_and_a_binding_view_mint_nothing_before_confirmation() {
+        let (_entra, kernel, auth) = binding_harness().await;
+        let company = company_callback(&auth).await;
+        let personal = callback_for(&auth, 0, binding_leg("leg-nonce"), 0).await.unwrap();
+        assert_pending(&company);
+        assert_pending(&personal);
+        let req = bound_request(&company.binding_receipt, &personal.binding_receipt);
+        let resp = auth.mint_bound_sign_in(None, req).await.unwrap();
+        resp.validate().unwrap();
+        assert!(!resp.signed_in);
+        assert!(resp.access_token.is_empty() && resp.refresh_token.is_empty());
+        assert_eq!((resp.access_token_expires_in, resp.refresh_token_expires_in), (0, 0));
+        assert_eq!(resp.callback_url, SPA);
+        assert_eq!(resp.binding, personal.binding);
+        let bound = kernel.bound.lock().unwrap();
+        assert_eq!(bound.len(), 3);
+        assert!(bound.iter().all(|r| !r.confirm && r.trace_id == TRACE_ID && r.transaction_id == TXN));
+    }
+
+    #[tokio::test]
+    async fn receipts_from_another_transaction_or_leg_and_oauth_state_are_refused_before_kernel() {
+        use tonic::Code;
+        let (_entra, kernel, auth) = binding_harness().await;
+        let company = company_callback(&auth).await.binding_receipt;
+        let personal = callback_for(&auth, 0, binding_leg("leg-nonce"), 0).await.unwrap().binding_receipt;
+        let other_id = format!("{TXN}-other");
+        let other_leg = Leg { transaction_id: Some(other_id.clone()), ..binding_leg("leg-nonce") };
+        let other = callback_for(&auth, 0, other_leg, 0).await.unwrap().binding_receipt;
+        let state = {
+            let guard = auth.require_state().await.unwrap();
+            let s = guard.as_ref().unwrap();
+            s.state_codec.encode(&s.keys[0], SPA, "verifier", None)
+        };
+        let before = kernel.bound.lock().unwrap().clone();
+        for (req, code) in [
+            (BoundSignInRequest { transaction_id: other_id, ..bound_request(&company, "") }, Code::PermissionDenied),
+            (bound_request(&company, &other), Code::PermissionDenied),
+            (bound_request(&personal, ""), Code::PermissionDenied),
+            (bound_request(&company, &company), Code::PermissionDenied),
+            (bound_request(&state, ""), Code::Unauthenticated),
+        ] {
+            let err = auth.mint_bound_sign_in(None, req).await.unwrap_err();
+            assert_eq!(err.code(), code);
+            assert_eq!(*kernel.bound.lock().unwrap(), before);
+        }
+    }
+
+    #[tokio::test]
+    async fn unopenable_and_expired_receipts_are_refused_before_kernel() {
+        let (_entra, kernel, auth) = binding_harness().await;
+        let company = company_callback(&auth).await.binding_receipt;
+        let (other_entra, _, other_auth) = binding_harness().await;
+        let provider = ProviderConfig { client_secret: "another-key".to_string(), ..entra_provider(&other_entra.base) };
+        other_auth.apply_config(&Config {
+            nonce_expire_seconds: 300,
+            ..config(vec![provider])
+        }).await.unwrap();
+        let (expired, wrong_key) = {
+            let guard = auth.require_state().await.unwrap();
+            let codec = &guard.as_ref().unwrap().state_codec;
+            let receipt = codec.open_receipt(&company).unwrap();
+            let other = other_auth.require_state().await.unwrap();
+            let wrong_key = other.as_ref().unwrap().state_codec.seal_receipt(&receipt);
+            (codec.seal_receipt(&BindingReceipt { issued_at: now() - 601, ..receipt }), wrong_key)
+        };
+        let before = kernel.bound.lock().unwrap().clone();
+        for sealed in ["garbage", &expired, &wrong_key] {
+            for req in [bound_request(sealed, ""), bound_request(&company, sealed)] {
+                let err = auth.mint_bound_sign_in(None, req).await.unwrap_err();
+                assert_eq!(err.code(), tonic::Code::Unauthenticated);
+                assert_eq!(err.message(), "this sign-in has expired or is not this browser's; sign in again");
+                assert_eq!(*kernel.bound.lock().unwrap(), before);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unknown_binding_keeps_kernels_not_found() {
+        let (_entra, _, mut auth) = binding_harness().await;
+        let company = company_callback(&auth).await;
+        let kernel = Arc::new(RecordingKernel { refuse_bound: Some(tonic::Code::NotFound), ..Default::default() });
+        auth.kernel = kernel.clone();
+        let req = bound_request(&company.binding_receipt, "");
+        let err = auth.mint_bound_sign_in(None, req).await.unwrap_err();
+        assert_eq!(err.code(), tonic::Code::NotFound);
+        let err = callback_for(&auth, 0, binding_leg("leg-nonce"), 0).await.unwrap_err();
+        assert_eq!(err.code(), tonic::Code::NotFound);
+        let bound = kernel.bound.lock().unwrap();
+        assert_eq!(bound.len(), 2);
+        assert!(bound.iter().all(|r| r.trace_id == TRACE_ID && r.transaction_id == TXN));
+    }
+
+    #[tokio::test]
+    async fn a_personal_receipt_must_be_fresh_and_issued_after_the_company_leg_opened() {
+        let (_entra, kernel, auth) = binding_harness().await;
+        let company = company_callback(&auth).await.binding_receipt;
+        let before = kernel.bound.lock().unwrap().clone();
+        let receipts = {
+            let guard = auth.require_state().await.unwrap();
+            let codec = &guard.as_ref().unwrap().state_codec;
+            let r = codec.open_receipt(&company).unwrap();
+            let opened = r.issued_at;
+            [(opened, Some(opened - 3600)), (opened - 1, Some(opened)), (opened, None)].map(|(issued_at, auth_time)| {
+                codec.seal_receipt(&BindingReceipt {
+                    leg: ReceiptLeg::Personal,
+                    transaction_id: TXN.to_string(),
+                    issued_at,
+                    auth_time,
+                    callback_url: SPA.to_string(),
+                })
+            })
+        };
+        for personal in receipts {
+            let req = BoundSignInRequest { confirm: true, ..bound_request(&company, &personal) };
+            let err = auth.mint_bound_sign_in(None, req).await.unwrap_err();
+            assert_eq!(err.code(), tonic::Code::PermissionDenied);
+            assert_eq!(*kernel.bound.lock().unwrap(), before);
+        }
+    }
+
+    #[tokio::test]
+    async fn confirming_without_a_personal_receipt_or_skip_stops_before_kernel() {
+        let (_entra, kernel, auth) = binding_harness().await;
+        let company = company_callback(&auth).await;
+        let before = kernel.bound.lock().unwrap().clone();
+        let req = BoundSignInRequest { confirm: true, ..bound_request(&company.binding_receipt, "") };
+        let err = auth.mint_bound_sign_in(None, req).await.unwrap_err();
+        assert_eq!(err.code(), tonic::Code::FailedPrecondition);
+        assert_eq!(err.message(), "sign in with your personal account first, or choose to skip it");
+        assert_eq!(*kernel.bound.lock().unwrap(), before);
+    }
+
+    #[tokio::test]
+    async fn an_ordinary_fleet_sign_in_with_empty_tokens_is_never_binding_pending() {
+        let (_entra, kernel, auth) = harness(TID, vec![], |_| vec![]).await;
+        let resp = callback_for(&auth, 0, Leg::default(), 0).await.unwrap();
+        assert!(!resp.binding_pending);
+        assert!(resp.binding_receipt.is_empty() && resp.binding.is_none());
+        assert!(resp.validate().is_err());
+        assert!(kernel.bound.lock().unwrap().is_empty());
+    }
+
     fn authorize_request(leg: SignInLeg) -> AuthorizeRequest {
         AuthorizeRequest {
             provider_index: 0,
@@ -5034,7 +5406,7 @@ mod kernel_mint_status_tests {
             tonic::Code::InvalidArgument,
             tonic::Code::NotFound,
         ] {
-            let status = kernel_mint_status(tonic::Status::new(code, REASON));
+            let status = kernel_mint_status("MintUserToken", tonic::Status::new(code, REASON));
             assert_eq!(status.code(), code, "got {status:?}");
             assert_eq!(status.message(), REASON, "got {status:?}");
         }
@@ -5042,7 +5414,7 @@ mod kernel_mint_status_tests {
 
     #[test]
     fn kernel_unavailable_stays_unavailable() {
-        let status = kernel_mint_status(tonic::Status::unavailable("connection refused"));
+        let status = kernel_mint_status("MintUserToken", tonic::Status::unavailable("connection refused"));
         assert_eq!(status.code(), tonic::Code::Unavailable, "got {status:?}");
         assert!(status.message().contains("connection refused"), "got {status:?}");
     }
@@ -5057,7 +5429,7 @@ mod kernel_mint_status_tests {
             tonic::Code::Unimplemented,
             tonic::Code::DataLoss,
         ] {
-            let status = kernel_mint_status(tonic::Status::new(code, "boom"));
+            let status = kernel_mint_status("MintUserToken", tonic::Status::new(code, "boom"));
             assert_eq!(status.code(), tonic::Code::Internal, "{code:?}: got {status:?}");
             assert!(status.message().contains("kernel token mint failed"), "got {status:?}");
         }

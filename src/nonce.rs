@@ -65,7 +65,35 @@ fn is_zero(v: &i32) -> bool {
     *v == 0
 }
 
-/// AES-256-GCM codec for OAuth2 state parameters.
+/// Kernel keeps a pending sign-in binding for ten minutes.
+const BINDING_RECEIPT_TTL_SECS: i64 = 600;
+
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub enum ReceiptLeg {
+    Company,
+    Personal,
+}
+
+/// The completed leg oauth vouches for after kernel accepts its proof.
+#[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct BindingReceipt {
+    #[serde(rename = "r")]
+    pub leg: ReceiptLeg,
+    #[serde(rename = "x")]
+    pub transaction_id: String,
+    #[serde(rename = "t")]
+    pub issued_at: i64,
+    #[serde(rename = "a")]
+    pub auth_time: Option<i64>,
+    #[serde(rename = "c")]
+    pub callback_url: String,
+}
+
+pub fn unix_now() -> i64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() as i64
+}
+
+/// AES-256-GCM codec for OAuth2 state parameters and sign-in binding receipts.
 ///
 /// The key is derived from the sorted client secrets of the providers it is
 /// given (the fleet-wide ones, see `auth::flow_state`), plus the Apple .p8 key
@@ -75,6 +103,7 @@ fn is_zero(v: &i32) -> bool {
 /// minted secret differs per pod and per minute, so it cannot key the state.
 pub struct StateCodec {
     cipher: Aes256Gcm,
+    receipt_cipher: Aes256Gcm,
     ttl_secs: i64,
 }
 
@@ -85,16 +114,20 @@ impl StateCodec {
         let mut secrets: Vec<&str> = providers.iter().map(|p| p.client_secret.as_str()).collect();
         secrets.sort();
 
-        let mut hasher = Sha256::new();
-        hasher.update(b"identity-state:");
-        for s in &secrets {
-            hasher.update(s.as_bytes());
+        let cipher_for = |prefix: &[u8]| {
+            let mut hasher = Sha256::new();
+            hasher.update(prefix);
+            for s in &secrets {
+                hasher.update(s.as_bytes());
+            }
+            hasher.update(apple_key_p8.as_bytes());
+            Aes256Gcm::new(&hasher.finalize())
+        };
+        Self {
+            cipher: cipher_for(b"identity-state:"),
+            receipt_cipher: cipher_for(b"signin-binding-receipt:"),
+            ttl_secs,
         }
-        hasher.update(apple_key_p8.as_bytes());
-        let key = hasher.finalize();
-
-        let cipher = Aes256Gcm::new(&key);
-        Self { cipher, ttl_secs }
     }
 
     /// Encrypt state payload into a URL-safe base64 string.
@@ -119,16 +152,11 @@ impl StateCodec {
         session_id: Option<&str>,
         leg: Leg,
     ) -> String {
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs() as i64;
-
         self.seal(&StatePayload {
             provider: provider.clone(),
             callback_url: callback_url.to_string(),
             code_verifier: code_verifier.to_string(),
-            created_at: now,
+            created_at: unix_now(),
             session_id: session_id.map(|s| s.to_string()),
             given_name: None,
             family_name: None,
@@ -139,45 +167,13 @@ impl StateCodec {
     /// Encrypt an existing payload as-is, `created_at` included, so re-sealing
     /// a decoded state never extends its lifetime.
     pub fn seal(&self, payload: &StatePayload) -> String {
-        let plaintext = serde_json::to_vec(payload).unwrap();
-
-        let nonce = Aes256Gcm::generate_nonce(&mut OsRng);
-        let ciphertext = self.cipher.encrypt(&nonce, plaintext.as_ref()).unwrap();
-
-        // Prepend nonce to ciphertext
-        let mut out = nonce.to_vec();
-        out.extend_from_slice(&ciphertext);
-
-        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&out)
+        seal_payload(&self.cipher, payload)
     }
 
     /// Decrypt a state string back into payload. Returns error if invalid or expired.
     pub fn decode(&self, state: &str) -> Result<StatePayload, String> {
-        use base64::Engine;
-
-        let data = base64::engine::general_purpose::URL_SAFE_NO_PAD
-            .decode(state)
-            .map_err(|e| format!("invalid state encoding: {e}"))?;
-
-        if data.len() < 12 {
-            return Err("state too short".to_string());
-        }
-
-        let nonce_buf: [u8; 12] = data[..12].try_into().unwrap();
-        let plaintext = self
-            .cipher
-            .decrypt(&nonce_buf.into(), &data[12..])
-            .map_err(|_| "state decryption failed (tampered or wrong key)".to_string())?;
-
-        let payload: StatePayload =
-            serde_json::from_slice(&plaintext).map_err(|e| format!("invalid state payload: {e}"))?;
-
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs() as i64;
-
-        let age = now - payload.created_at;
+        let payload: StatePayload = open_payload(&self.cipher, state, "state")?;
+        let age = unix_now() - payload.created_at;
         if age > self.ttl_secs {
             return Err(format!(
                 "state expired (age {age}s, ttl {}s)",
@@ -187,6 +183,42 @@ impl StateCodec {
 
         Ok(payload)
     }
+
+    pub fn seal_receipt(&self, r: &BindingReceipt) -> String {
+        seal_payload(&self.receipt_cipher, r)
+    }
+
+    pub fn open_receipt(&self, s: &str) -> Result<BindingReceipt, String> {
+        let receipt: BindingReceipt = open_payload(&self.receipt_cipher, s, "binding receipt")?;
+        let now = unix_now();
+        if receipt.issued_at < now - BINDING_RECEIPT_TTL_SECS || receipt.issued_at > now + 60 {
+            return Err("binding receipt is expired or future-dated".to_string());
+        }
+        Ok(receipt)
+    }
+}
+
+fn seal_payload(cipher: &Aes256Gcm, payload: &impl serde::Serialize) -> String {
+    let plaintext = serde_json::to_vec(payload).unwrap();
+    let nonce = Aes256Gcm::generate_nonce(&mut OsRng);
+    let ciphertext = cipher.encrypt(&nonce, plaintext.as_ref()).unwrap();
+    let mut out = nonce.to_vec();
+    out.extend_from_slice(&ciphertext);
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&out)
+}
+
+fn open_payload<T: serde::de::DeserializeOwned>(cipher: &Aes256Gcm, s: &str, kind: &str) -> Result<T, String> {
+    let data = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(s)
+        .map_err(|e| format!("invalid {kind} encoding: {e}"))?;
+    if data.len() < 12 {
+        return Err(format!("{kind} too short"));
+    }
+    let nonce_buf: [u8; 12] = data[..12].try_into().unwrap();
+    let plaintext = cipher
+        .decrypt(&nonce_buf.into(), &data[12..])
+        .map_err(|_| format!("{kind} decryption failed (tampered or wrong key)"))?;
+    serde_json::from_slice(&plaintext).map_err(|e| format!("invalid {kind} payload: {e}"))
 }
 
 /// Generate a PKCE code_verifier (43 chars, RFC 7636).
@@ -221,6 +253,48 @@ mod tests {
             family_name: None,
             leg: Leg::default(),
         }
+    }
+
+    fn receipt() -> BindingReceipt {
+        BindingReceipt {
+            leg: ReceiptLeg::Personal,
+            transaction_id: "x".repeat(32),
+            issued_at: unix_now(),
+            auth_time: Some(unix_now() - 5),
+            callback_url: payload().callback_url,
+        }
+    }
+
+    #[test]
+    fn a_binding_receipt_round_trips() {
+        let codec = StateCodec::new(&[], "key", 300);
+        let r = receipt();
+        assert_eq!(codec.open_receipt(&codec.seal_receipt(&r)).unwrap(), r);
+    }
+
+    #[test]
+    fn a_tampered_receipt_is_refused() {
+        let codec = StateCodec::new(&[], "key", 300);
+        let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        let mut bytes = b64.decode(codec.seal_receipt(&receipt())).unwrap();
+        bytes[12] ^= 1;
+        assert!(codec.open_receipt(&b64.encode(bytes)).is_err());
+    }
+
+    #[test]
+    fn expired_and_future_dated_receipts_are_refused() {
+        let codec = StateCodec::new(&[], "key", 3600);
+        for issued_at in [unix_now() - 601, unix_now() + 120] {
+            let sealed = codec.seal_receipt(&BindingReceipt { issued_at, ..receipt() });
+            assert!(codec.open_receipt(&sealed).is_err());
+        }
+    }
+
+    #[test]
+    fn states_and_binding_receipts_use_separate_keys() {
+        let codec = StateCodec::new(&[], "key", 300);
+        assert!(codec.open_receipt(&codec.seal(&payload())).unwrap_err().contains("decryption failed"));
+        assert!(codec.decode(&codec.seal_receipt(&receipt())).err().unwrap().contains("decryption failed"));
     }
 
     /// A state in the wire format (a 12-byte nonce, then the AES-256-GCM

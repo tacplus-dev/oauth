@@ -367,6 +367,18 @@ service Auth {
     option (spec.rpc) = {principal: RPC_PRINCIPAL_USER, exposure: RPC_EXPOSURE_EXTERNAL, flags: [RPC_FLAG_SELF_AUTHENTICATES]};
   }
 
+  // MintBoundSignIn completes a first company sign-in. After AuthorizeSignInDomain,
+  // MintCallbackTokens answers binding_pending with a company receipt. After
+  // Authorize with SIGN_IN_LEG_BINDING and the same transaction_id, it answers
+  // binding_pending with a personal receipt. Without confirm, MintBoundSignIn
+  // names both identities. With confirm it binds them and returns the session.
+  // skip_personal binds the company subject without linking a personal account.
+  // oauth checks the receipts before forwarding to kernel's Mint.MintBoundSignIn.
+  // Both identities come from kernel, never from the browser.
+  rpc MintBoundSignIn(BoundSignInRequest) returns (BoundSignInResponse) {
+    option (spec.rpc) = {principal: RPC_PRINCIPAL_USER, exposure: RPC_EXPOSURE_EXTERNAL, flags: [RPC_FLAG_SELF_AUTHENTICATES]};
+  }
+
   // RevokeSession invalidates the session and optionally redirects to the IDP logout.
   rpc RevokeSession(LogoutRequest) returns (LogoutResponse) {
     option (spec.rpc) = {principal: RPC_PRINCIPAL_USER, exposure: RPC_EXPOSURE_EXTERNAL, flags: [RPC_FLAG_PUBLIC_NO_AUTH]};
@@ -618,26 +630,66 @@ message CallbackRequest {
   string state = 2 [(spec.assert_required) = true];
 }
 
-// CallbackResponse contains the minted tokens and the callback destination.
+// CallbackResponse carries a session or a binding receipt and the callback destination.
 message CallbackResponse {
-  // refresh_token is the long-lived refresh token signed by kernel.
-  string refresh_token = 1 [(spec.assert_required) = true, (spec.assert_min_size) = 1];
+  // refresh_token is the long-lived token signed by kernel, required unless binding_pending.
+  string refresh_token = 1 [(spec.required_if_false) = "binding_pending"];
 
-  // access_token is the short-lived access token for immediate use.
-  string access_token = 2 [(spec.assert_required) = true, (spec.assert_min_size) = 1];
+  // access_token is the token for immediate use, required unless binding_pending.
+  string access_token = 2 [(spec.required_if_false) = "binding_pending"];
 
   // callback_url is the original URL to redirect the user back to.
   string callback_url = 3 [(spec.assert_required) = true, (spec.assert_url) = URL_SCHEME_HTTPS];
 
-  // access_token_expires_in is the access token lifetime in seconds.
-  int64 access_token_expires_in = 4 [(spec.assert_gt) = 0];
+  // access_token_expires_in is the positive access token lifetime in seconds, zero when binding_pending.
+  int64 access_token_expires_in = 4 [(spec.assert_ge) = 0, (spec.required_if_false) = "binding_pending"];
 
-  // refresh_token_expires_in is the refresh token lifetime in seconds.
-  int64 refresh_token_expires_in = 5 [(spec.assert_gt) = 0];
+  // refresh_token_expires_in is the positive refresh token lifetime in seconds, zero when binding_pending.
+  int64 refresh_token_expires_in = 5 [(spec.assert_ge) = 0, (spec.required_if_false) = "binding_pending"];
 
   // transaction_id is the sign-in transaction the state carried
   // (AuthorizeRequest.transaction_id); empty when it carried none.
   string transaction_id = 6 [(spec.assert_max_size) = 128];
+
+  // binding_pending says kernel opened (company leg) or advanced (personal leg)
+  // the binding step of a first company sign-in. No session tokens are minted.
+  bool binding_pending = 7;
+
+  // binding_receipt is oauth's sealed record of this leg for MintBoundSignIn.
+  string binding_receipt = 8 [(spec.required_if_true) = "binding_pending", (spec.assert_max_size) = 4096];
+
+  // binding names the identities kernel says to show at the binding step.
+  SignInBindingView binding = 9;
+}
+
+// SignInBindingView carries the identity fields from kernel's MintBoundSignInResponse.
+// The emails are the IdPs' own claims for display only.
+message SignInBindingView {
+  string tenant_namespace = 1 [(spec.assert_max_size) = 512];
+  string company_email = 2 [(spec.assert_max_size) = 512];
+  string personal_idp_id = 3 [(spec.assert_max_size) = 128];
+  string personal_email = 4 [(spec.assert_max_size) = 512];
+  bool personal_has_account = 5;
+}
+
+// BoundSignInRequest presents the receipts for the sign-in transaction.
+message BoundSignInRequest {
+  string transaction_id = 1 [(spec.assert_required) = true, (spec.assert_min_size) = 32, (spec.assert_max_size) = 128];
+  string company_receipt = 2 [(spec.assert_required) = true, (spec.assert_max_size) = 4096];
+  string personal_receipt = 3 [(spec.assert_max_size) = 4096];
+  bool confirm = 4;
+  bool skip_personal = 5;
+}
+
+// BoundSignInResponse names the identities and carries the session on confirmation.
+message BoundSignInResponse {
+  SignInBindingView binding = 1;
+  bool signed_in = 2;
+  string refresh_token = 3 [(spec.required_if_true) = "signed_in"];
+  string access_token = 4 [(spec.required_if_true) = "signed_in"];
+  string callback_url = 5 [(spec.assert_required) = true, (spec.assert_url) = URL_SCHEME_HTTPS];
+  int64 access_token_expires_in = 6 [(spec.assert_ge) = 0, (spec.required_if_true) = "signed_in"];
+  int64 refresh_token_expires_in = 7 [(spec.assert_ge) = 0, (spec.required_if_true) = "signed_in"];
 }
 
 // FormPostCallbackRequest is the form an IDP POSTs with response_mode=form_post.
