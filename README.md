@@ -34,7 +34,8 @@ and CLI/device token brokering via bidirectional streaming.
 |-----|-------------|
 | `ListProviders` | Returns configured OAuth/OIDC providers |
 | `Authorize` | Initiates OAuth flow — returns authorization URL |
-| `MintCallbackTokens` | Handles IDP callback — exchanges code, verifies token, mints |
+| `MintCallbackTokens` | Handles IDP callback — exchanges code, verifies token, mints (or answers `binding_pending`) |
+| `MintBoundSignIn` | The binding step of a first company sign-in: names both identities, binds on confirm |
 | `RevokeSession` | Invalidates session |
 
 ### oauth.Session
@@ -141,6 +142,45 @@ test proves it makes no DNS query. A changed issuer is to be reported and never
 followed on its own. Part 2 is pending: registration, the re-check and writing
 the domain's state back (where they live, oauth or kernel, and tacplus#1256);
 nothing calls the reader yet.
+
+## The binding step of a first company sign-in
+
+A person's first sign-in through a tenant's own IdP (oauth#67, kernel#26; roadmap
+`decisions/login-flow-panel-2026-10-29/SYNTHESIS.md`, point 1) binds that
+company subject to a person in kernel. Only kernel writes the mapping; oauth
+brokers the two legs and checks they belong together. What the webapp sees:
+
+1. **Company leg.** `AuthorizeSignInDomain` with a `transaction_id` the webapp
+   drew and bound to its cookie; the IdP returns; `MintCallbackTokens`.
+   Kernel has no mapping for the subject, opens a binding and mints nothing
+   (MintUserToken answers OK, no tokens). oauth answers `binding_pending: true`,
+   no tokens, the `transaction_id`, a sealed `binding_receipt` of this leg and
+   `binding`: the identities kernel names (its `Mint.MintBoundSignIn` without
+   `confirm`). A mapped subject gets its session as before.
+2. **Personal leg.** `Authorize` with `leg: SIGN_IN_LEG_BINDING` and the same
+   `transaction_id` (a fresh sign-in: `prompt=login`, `max_age=0`, a nonce of
+   its own); `MintCallbackTokens` again answers `binding_pending` with a
+   personal receipt and both identities.
+3. **Confirmation.** `MintBoundSignIn` with the `transaction_id`, both receipts
+   and the person's choice. Without `confirm` it only names the identities;
+   with `confirm` it binds them and returns the session (`signed_in`, the
+   tokens, `callback_url`), as `MintCallbackTokens` does; `skip_personal` binds
+   the company subject to a new person with no personal account (the personal
+   receipt may then be left out).
+
+A receipt is oauth's own record of a leg kernel accepted, sealed with a key of
+its own (derived like the state key, so every instance opens it) and good for
+10 minutes, kernel's binding lifetime. Before forwarding, oauth refuses
+(nothing reaches kernel): a receipt it cannot open or that expired; a receipt
+of another transaction or of the other leg; a personal leg recorded before the
+company leg, or whose `auth_time` is older than the company leg (kernel checks
+that too, against its own opening); `confirm` without a personal receipt or
+`skip_personal`. Neither identity is taken from the browser: both come from
+kernel. The forward carries the request's `trace_id`.
+
+A re-bind (a mapping whose person kernel no longer knows) also opens a binding,
+but kernel answers it FAILED_PRECONDITION with a message, not OK: oauth passes
+that refusal through and gives no receipt (PROPOSALS.md).
 
 ## Key Files
 

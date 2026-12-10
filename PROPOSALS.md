@@ -143,6 +143,24 @@ the looper then marks it `promoted` or `declined` here with the date.
   the claims kernel mints from (tacplus-dev/kernel#26 consumes them), and echoes the transaction in CallbackResponse.
   The cookie that binds the transaction to the browser, the confirmation screen naming both identities and the "show
   the IdP's host before redirecting" step are the webapp's: no repository of tacplus-dev holds that work yet.
+- **The gateway's binding UI (G3) and what it must keep** (2026-12-10, #67): oauth answers the binding step
+  (README, "The binding step of a first company sign-in"); the page (tacplus-dev/gateway, webapp-login) must:
+  draw the `transaction_id` (32-128 URL-safe random characters) and keep it in an HttpOnly, Secure, SameSite=Lax
+  cookie scoped to the sign-in path, sent with AuthorizeSignInDomain and the personal leg's Authorize, and check it
+  against `CallbackResponse.transaction_id` on each return; keep the two `binding_receipt`s server side or in that
+  cookie, never in localStorage or a URL, and clear the cookie on confirm, skip, cancel or error; on
+  `binding_pending` without a personal receipt show the "link your personal account" prompt (Authorize with
+  `leg: SIGN_IN_LEG_BINDING`, same transaction) and a skip; after the personal leg show the confirmation naming both
+  identities from `binding` (`company_email` at `tenant_namespace`, `personal_email`, and whether that account
+  exists already); confirm or skip with `MintBoundSignIn` and take its session as MintCallbackTokens' (store the
+  tokens, follow `callback_url`); a NOT_FOUND or an expired receipt (UNAUTHENTICATED) restarts from the company
+  sign-in (10 minutes). The new rpc and fields reach the page only after a fleet relock and a FLEET_COMMIT bump.
+- **A re-bind has no "binding opened" signal** (2026-12-10, #67): kernel 61e8312 opens a re-bind (a company mapping
+  whose person is gone, IdentityServiceImpl `mintCompanySignIn`) and answers FAILED_PRECONDITION with the message
+  "this account needs re-linking...", where a first binding answers OK and empty. oauth does not match message text,
+  so a re-bind gets no receipt and cannot reach MintBoundSignIn: the person sees the refusal. Proposal (kernel): answer
+  a re-bind as a first binding (OK, empty, with the rebind kept on kernel's side), or give the refusal a stable reason
+  code (gateway#19's G4 needs one too).
 - **The `_tacplus.<domain>` record, part 2: registration, the re-check and the write-back** (2026-12-09, #66): part 1
   is in (`src/signin_domain.rs`, the reader and its refusals, called by nothing). Open before part 2: (a) where
   registration and the periodic re-check live, oauth or kernel, and who writes `Domain.state` / `lapsed_at` (oauth
