@@ -13,10 +13,11 @@
 //! is reported and never followed on its own (the tenant's admin confirms it),
 //! and a record the DNS says is gone (`Refusal::is_absent`) follows the lapse
 //! rule, `dns_lapse_grace_seconds`; a failed lookup or fetch changes nothing.
+//! A fetched document with unreadable JSON or unusable endpoints is refused.
 //! DNS carries no secret: the client id and secret stay in the tenant's config.
 //!
-//! Part 2 (registration, the re-check, the write-back of the domain's state) is
-//! not built, so nothing calls this yet.
+//! `signin_check` classifies the answer for kernel. Registration and the
+//! periodic re-check do not call it yet.
 // Nothing outside the tests calls the reader until part 2 (oauth#66) does.
 #![cfg_attr(not(test), allow(dead_code))]
 
@@ -78,17 +79,19 @@ pub enum Refusal {
     BadIssuer(&'static str),
     /// The issuer's host is not public, by its name or by its addresses.
     NonPublicHost,
-    /// The discovery fetch failed, or its document is not usable. Like
-    /// `LookupFailed`, it changes nothing and is reported.
+    /// The discovery fetch failed. Like `LookupFailed`, it changes nothing.
     DiscoveryFailed(String),
+    /// The issuer published a discovery document the reader cannot use.
+    DiscoveryUnusable(String),
     /// The discovery document names another issuer than the record.
     IssuerMismatch { record: String, discovered: String },
 }
 
 impl Refusal {
     /// Whether the DNS said that the domain names no IdP: the one refusal the
-    /// lapse rule counts. A failed lookup or fetch is not, and neither is a
-    /// record that is there but refused (the re-check reports that).
+    /// lapse rule counts at once. A failed lookup or fetch is not, and neither
+    /// is a record that is there but refused: that counts only once persistent
+    /// (Jody, oauth#66 2026-12-10; `signin_check` classifies it for kernel).
     pub fn is_absent(&self) -> bool {
         matches!(self, Self::NoRecord)
     }
@@ -106,6 +109,7 @@ impl std::fmt::Display for Refusal {
             Self::BadIssuer(why) => write!(f, "the issuer URL has {why}"),
             Self::NonPublicHost => f.write_str("the issuer's host is not public"),
             Self::DiscoveryFailed(e) => write!(f, "the issuer's discovery failed: {e}"),
+            Self::DiscoveryUnusable(why) => write!(f, "the issuer's discovery document is unusable: {why}"),
             Self::IssuerMismatch { record, discovered } => {
                 write!(f, "the discovery document names issuer {discovered:?}, the record {record:?}")
             }
@@ -309,10 +313,10 @@ fn discovered(doc: &serde_json::Map<String, Value>, iss: &str) -> Result<Record,
     let endpoint = |key: &str| -> Result<Option<String>, Refusal> {
         let Some(value) = doc.get(key) else { return Ok(None) };
         let https = value.as_str().filter(|v| Url::parse(v).is_ok_and(|u| u.scheme() == "https"));
-        https.map(|v| Some(v.to_string())).ok_or_else(|| Refusal::DiscoveryFailed(format!("{key} is not an https URL")))
+        https.map(|v| Some(v.to_string())).ok_or_else(|| Refusal::DiscoveryUnusable(format!("{key} is not an https URL")))
     };
     let required =
-        |key: &str| endpoint(key)?.ok_or_else(|| Refusal::DiscoveryFailed(format!("the document has no {key}")));
+        |key: &str| endpoint(key)?.ok_or_else(|| Refusal::DiscoveryUnusable(format!("the document has no {key}")));
     Ok(Record {
         issuer: issuer.to_string(),
         authorization_endpoint: required("authorization_endpoint")?,
@@ -340,13 +344,13 @@ async fn discover(fetcher: &dyn DiscoveryFetcher, iss: &str, url: &Url) -> Resul
         FetchError::Failed(e) => Refusal::DiscoveryFailed(e),
     })?;
     let doc: Value =
-        serde_json::from_slice(&body).map_err(|e| Refusal::DiscoveryFailed(format!("the document is not JSON: {e}")))?;
-    let doc = doc.as_object().ok_or_else(|| Refusal::DiscoveryFailed("the document is not an object".to_string()))?;
+        serde_json::from_slice(&body).map_err(|e| Refusal::DiscoveryUnusable(format!("the document is not JSON: {e}")))?;
+    let doc = doc.as_object().ok_or_else(|| Refusal::DiscoveryUnusable("the document is not an object".to_string()))?;
     discovered(doc, iss)
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::collections::HashMap;
     use std::sync::Mutex;
@@ -354,7 +358,7 @@ mod tests {
     /// Answers TXT from a table, recording the names asked. A name not in it
     /// is NXDOMAIN; `_tacplus.servfail.example` fails.
     #[derive(Default)]
-    struct FakeResolver {
+    pub(crate) struct FakeResolver {
         txt: HashMap<String, Vec<String>>,
         asked: Mutex<Vec<String>>,
     }
@@ -377,7 +381,7 @@ mod tests {
     /// Answers discovery from a table by URL, recording the URLs asked. A URL
     /// not in it fails.
     #[derive(Default)]
-    struct FakeFetcher {
+    pub(crate) struct FakeFetcher {
         docs: HashMap<String, Result<Vec<u8>, FetchError>>,
         asked: Mutex<Vec<String>>,
     }
@@ -390,11 +394,11 @@ mod tests {
         }
     }
 
-    const ISS: &str = "https://idp.example.com";
-    const WELL_KNOWN: &str = "https://idp.example.com/.well-known/openid-configuration";
+    pub(crate) const ISS: &str = "https://idp.example.com";
+    pub(crate) const WELL_KNOWN: &str = "https://idp.example.com/.well-known/openid-configuration";
 
     /// A discovery document for `issuer`, with `edit` applied.
-    fn doc(issuer: &str, edit: impl FnOnce(&mut serde_json::Map<String, Value>)) -> Vec<u8> {
+    pub(crate) fn doc(issuer: &str, edit: impl FnOnce(&mut serde_json::Map<String, Value>)) -> Vec<u8> {
         let mut d = serde_json::json!({
             "issuer": issuer,
             "authorization_endpoint": "https://idp.example.com/authorize",
@@ -407,7 +411,7 @@ mod tests {
     }
 
     /// `domain`'s TXT records, and the fetcher serving `docs`.
-    fn world(domain: &str, records: &[&str], docs: Vec<(&str, Result<Vec<u8>, FetchError>)>) -> (FakeResolver, FakeFetcher) {
+    pub(crate) fn world(domain: &str, records: &[&str], docs: Vec<(&str, Result<Vec<u8>, FetchError>)>) -> (FakeResolver, FakeFetcher) {
         let resolver = FakeResolver {
             txt: HashMap::from([(format!("_tacplus.{domain}"), records.iter().map(|r| r.to_string()).collect())]),
             ..Default::default()
@@ -424,7 +428,7 @@ mod tests {
         lookup(&resolver, &fetcher, "example.com").await
     }
 
-    fn good() -> Record {
+    pub(crate) fn good() -> Record {
         Record {
             issuer: ISS.to_string(),
             authorization_endpoint: "https://idp.example.com/authorize".to_string(),
@@ -583,20 +587,31 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_unusable_discovery_is_a_failure_not_absent() {
-        let cases: Vec<Result<Vec<u8>, FetchError>> = vec![
-            Err(FetchError::Failed("timed out".to_string())),
-            Ok(b"<html>".to_vec()),
-            Ok(b"[]".to_vec()),
-            Ok(doc(ISS, |d| { d.remove("jwks_uri"); })),
-            Ok(doc(ISS, |d| { d.insert("token_endpoint".into(), "http://idp.example.com/token".into()); })),
-            Ok(doc(ISS, |d| { d.insert("authorization_endpoint".into(), 7.into()); })),
-            Ok(doc(ISS, |d| { d.insert("end_session_endpoint".into(), "http://idp.example.com/logout".into()); })),
+    async fn a_failed_discovery_fetch_is_reported() {
+        let (resolver, fetcher) = world(
+            "example.com",
+            &["v=TAC1;iss=https://idp.example.com"],
+            vec![(WELL_KNOWN, Err(FetchError::Failed("timed out".into())))],
+        );
+        let refusal = lookup(&resolver, &fetcher, "example.com").await.unwrap_err();
+        assert_eq!(refusal, Refusal::DiscoveryFailed("timed out".into()));
+        assert!(!refusal.is_absent());
+    }
+
+    #[tokio::test]
+    async fn an_unusable_discovery_document_is_refused() {
+        let cases = [
+            b"<html>".to_vec(),
+            b"[]".to_vec(),
+            doc(ISS, |d| { d.remove("jwks_uri"); }),
+            doc(ISS, |d| { d.insert("token_endpoint".into(), "http://idp.example.com/token".into()); }),
+            doc(ISS, |d| { d.insert("authorization_endpoint".into(), 7.into()); }),
+            doc(ISS, |d| { d.insert("end_session_endpoint".into(), "http://idp.example.com/logout".into()); }),
         ];
         for (i, body) in cases.into_iter().enumerate() {
-            let (resolver, fetcher) = world("example.com", &["v=TAC1;iss=https://idp.example.com"], vec![(WELL_KNOWN, body)]);
+            let (resolver, fetcher) = world("example.com", &["v=TAC1;iss=https://idp.example.com"], vec![(WELL_KNOWN, Ok(body))]);
             let refusal = lookup(&resolver, &fetcher, "example.com").await.unwrap_err();
-            assert!(matches!(refusal, Refusal::DiscoveryFailed(_)), "case {i}: {refusal:?}");
+            assert!(matches!(refusal, Refusal::DiscoveryUnusable(_)), "case {i}: {refusal:?}");
             assert!(!refusal.is_absent(), "case {i}");
         }
     }

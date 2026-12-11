@@ -4,6 +4,7 @@ mod nonce;
 mod oidc;
 mod providers;
 mod service;
+mod signin_check;
 mod signin_domain;
 mod signin_email;
 #[cfg(test)]
