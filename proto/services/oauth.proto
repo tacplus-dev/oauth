@@ -140,13 +140,13 @@ message ProviderConfig {
   // except one with `apple` set, whose secret is minted per token exchange
   // (see AppleSignIn), or one with client_auth CLIENT_AUTH_FEDERATED. The
   // oauth service refuses a provider that has none of these.
-  string client_secret = 6;
+  string client_secret = 6 [(spec.sensitive) = {}];
 
   // authorization_endpoint overrides the auto-discovered authorization URL.
   string authorization_endpoint = 7 [(spec.assert_url) = URL_SCHEME_HTTPS];
 
   // token_endpoint overrides the auto-discovered token URL.
-  string token_endpoint = 8 [(spec.assert_url) = URL_SCHEME_HTTPS];
+  string token_endpoint = 8 [(spec.assert_url) = URL_SCHEME_HTTPS, (spec.not_sensitive) = true];
 
   // end_session_endpoint overrides the auto-discovered logout URL.
   string end_session_endpoint = 9 [(spec.assert_url) = URL_SCHEME_HTTPS];
@@ -252,7 +252,7 @@ message AppleSignIn {
   string team_id = 1 [(spec.assert_required) = true, (spec.assert_min_size) = 1];
 
   // key_id is the Key ID of the .p8 key; the client secret's kid header.
-  string key_id = 2 [(spec.assert_required) = true, (spec.assert_min_size) = 1];
+  string key_id = 2 [(spec.assert_required) = true, (spec.assert_min_size) = 1, (spec.not_sensitive) = true];
 
   // form_post_redirect_uri is the absolute URL of the Auth.BrokerFormPostCallback
   // route, e.g. https://console.example.com/oauth/Auth/BrokerFormPostCallback. It is
@@ -749,7 +749,7 @@ message ClusterOAuthProvider {
   string client_id = 2 [(spec.assert_required) = true, (spec.assert_min_size) = 1];
 
   // client_secret is the sensitive OAuth app secret; supplied by cluster admin.
-  string client_secret = 3 [(spec.assert_required) = true, (spec.assert_min_size) = 1];
+  string client_secret = 3 [(spec.assert_required) = true, (spec.assert_min_size) = 1, (spec.sensitive) = {}];
 
   // allowed_scopes are the OAuth2 scopes requested from this IDP.
   repeated string allowed_scopes = 4 [(spec.assert_max_size) = 16];
@@ -785,7 +785,7 @@ message OAuthProvider {
   string client_id = 2 [(spec.assert_required) = true, (spec.assert_min_size) = 1];
 
   // client_secret is the OAuth2 client secret; comes from secrets overlay layer.
-  string client_secret = 3 [(spec.assert_required) = true, (spec.assert_min_size) = 1];
+  string client_secret = 3 [(spec.assert_required) = true, (spec.assert_min_size) = 1, (spec.sensitive) = {}];
 
   // allowed_scopes are the OAuth2 scopes requested from this IDP.
   repeated string allowed_scopes = 4 [(spec.assert_max_size) = 16];
@@ -816,7 +816,7 @@ message ClaimMatcher {
   // IdP's as "origin_tid" (kernel#79). A re-auth reads the claims back off the
   // Schematic token, so a "tid" matcher matches the fresh sign-in only; oauth
   // logs a warning for one at every load.
-  string claim_key = 2 [(spec.assert_required) = true, (spec.assert_min_size) = 1];
+  string claim_key = 2 [(spec.assert_required) = true, (spec.assert_min_size) = 1, (spec.not_sensitive) = true];
 
   // claim_value is the expected value (e.g. "mycompany.com").
   string claim_value = 3 [(spec.assert_required) = true, (spec.assert_min_size) = 1];
@@ -846,5 +846,5 @@ message OAuthTenantConfig {
 
   // signin_idp_client_secret is the client secret of signin.idp's client at
   // its IdP; comes from the secrets overlay layer, as OAuthProvider's.
-  string signin_idp_client_secret = 4 [(spec.assert_max_size) = 1024];
+  string signin_idp_client_secret = 4 [(spec.assert_max_size) = 1024, (spec.sensitive) = {}];
 }
