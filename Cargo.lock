@@ -1225,6 +1225,19 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6dbf3de79e51f3d586ab4cb9d5c3e2c14aa28ed23d180cf89b4df0454a69cc87"
 
 [[package]]
+name = "httpclient"
+version = "1.0.0"
+dependencies = [
+ "base64 0.21.7",
+ "log",
+ "oauth-model-types",
+ "reqwest",
+ "rustls",
+ "tokio",
+ "x509-cert",
+]
+
+[[package]]
 name = "httpdate"
 version = "1.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1864,6 +1877,7 @@ dependencies = [
  "grpcconfig",
  "grpcserver",
  "healthreporter",
+ "httpclient",
  "oauth-model-types",
  "rand 0.8.8",
  "regex",
@@ -2759,6 +2773,7 @@ dependencies = [
  "token",
  "tokio",
  "tonic",
+ "tonic-health",
  "tracing",
  "x509-parser",
 ]
